@@ -1,0 +1,6 @@
+{
+  "name": "Ключ — P2P Звонки и Чат",
+  "description": "Прямой мессенджер и голосовые/видеозвонки без сервера с подключением по QR-коду и криптографическому ключу.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

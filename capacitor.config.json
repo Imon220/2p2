@@ -1,0 +1,16 @@
+{
+  "appId": "app.klyuch.p2p",
+  "appName": "Ключ",
+  "webDir": "dist",
+  "backgroundColor": "#0D151C",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false,
+    "backgroundColor": "#0D151C"
+  }
+}

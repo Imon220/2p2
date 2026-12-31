@@ -130,12 +130,9 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.webkit.PermissionRequest;
-import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
-import com.getcapacitor.BridgeWebChromeClient;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -147,20 +144,6 @@ public class MainActivity extends BridgeActivity {
         super.onCreate(savedInstanceState);
         requestRuntimePermissions();
         startBackgroundService();
-    }
-
-    @Override
-    public void onStart() {
-        super.onStart();
-        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
-        if (webView != null) {
-            webView.setWebChromeClient(new BridgeWebChromeClient(getBridge()) {
-                @Override
-                public void onPermissionRequest(final PermissionRequest request) {
-                    runOnUiThread(() -> request.grant(request.getResources()));
-                }
-            });
-        }
     }
 
     private void requestRuntimePermissions() {

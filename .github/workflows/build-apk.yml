@@ -48,7 +48,7 @@ jobs:
 
       - name: Add Capacitor Android project
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           npx cap add android
           npx cap sync android
 
@@ -62,7 +62,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Rename APK with version
         run: cp android/app/outputs/apk/debug/app-debug.apk "klyuch-v${{ steps.meta.outputs.version }}.apk"

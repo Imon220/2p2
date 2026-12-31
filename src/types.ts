@@ -31,11 +31,17 @@ export interface TurnConfig {
   credential: string;
 }
 
+export interface RelayConfig {
+  enabled: boolean;
+  relays: string;
+}
+
 export interface Contact {
   id: string;
   fingerprint: string;
   safetyWords: string;
   displayName: string;
+  relaySecret?: string;
   lastMessage?: string;
   lastTimestamp?: number;
   unreadCount: number;
@@ -72,6 +78,16 @@ export interface HandshakePayload {
   name: string;
   fp: string;
   words: string;
+  secret?: string;
   sdp: string;
   ice: string[];
+}
+
+export interface InvitePayload {
+  v: 1;
+  t: 'invite';
+  name: string;
+  fp: string;
+  words: string;
+  secret: string;
 }

@@ -10,6 +10,7 @@ import {
   Paperclip,
   Phone,
   QrCode,
+  RefreshCw,
   Send,
   ShieldCheck,
   Square,
@@ -24,6 +25,8 @@ interface ChatViewProps {
   contact: Contact;
   messages: ChatMessage[];
   status: ConnectionStatus;
+  relayEnabled: boolean;
+  connectedRelayCount: number;
   externalCallError?: string;
   onDismissCallError?: () => void;
   onBack: () => void;
@@ -34,6 +37,7 @@ interface ChatViewProps {
     durationSec?: number
   ) => Promise<void>;
   onStartCall: (mode: 'audio' | 'video') => Promise<void> | void;
+  onReconnect: () => void;
   onOpenConnect: () => void;
   onDeleteContact: () => void;
 }
@@ -51,12 +55,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
   contact,
   messages,
   status,
+  relayEnabled,
+  connectedRelayCount,
   externalCallError,
   onDismissCallError,
   onBack,
   onSendMessage,
   onSendFile,
   onStartCall,
+  onReconnect,
   onOpenConnect,
   onDeleteContact,
 }) => {
@@ -259,7 +266,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     ? 'Прямое P2P соединение'
                     : status === 'connecting'
                       ? 'Подключение...'
-                      : 'Не в сети · Нужен QR'}
+                      : contact.relaySecret && relayEnabled
+                        ? 'Автопоиск через Nostr...'
+                        : 'Не в сети · Нужен QR'}
                 </span>
               </div>
             </div>
@@ -293,17 +302,38 @@ export const ChatView: React.FC<ChatViewProps> = ({
       {/* Reconnect prompt if offline */}
       {!isConnected && (
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-200/80 bg-amber-50/90 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-900/40 dark:bg-amber-950/30 dark:text-amber-200">
-          <span className="leading-snug">
-            Без сервера связь не восстанавливается сама. Нажмите QR для повторного входа.
-          </span>
-          <button
-            type="button"
-            onClick={onOpenConnect}
-            className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg bg-amber-900 px-3 py-1.5 font-semibold text-white hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 whitespace-nowrap"
-          >
-            <QrCode className="h-3.5 w-3.5" />
-            <span>Подключить</span>
-          </button>
+          {contact.relaySecret && relayEnabled ? (
+            <>
+              <span className="leading-snug">
+                Автопоиск собеседника через Nostr
+                {connectedRelayCount > 0 ? ` (${connectedRelayCount} реле)` : '...'}. Откройте приложение на обоих телефонах.
+              </span>
+              <button
+                type="button"
+                onClick={onReconnect}
+                className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg bg-amber-900 px-3 py-1.5 font-semibold text-white hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Повторить поиск</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="leading-snug">
+                {contact.relaySecret
+                  ? 'Автопоиск через Nostr выключен в разделе «Мой ключ».'
+                  : 'Для авто-связи без повторного сканирования обновите QR один раз.'}
+              </span>
+              <button
+                type="button"
+                onClick={onOpenConnect}
+                className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg bg-amber-900 px-3 py-1.5 font-semibold text-white hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 whitespace-nowrap"
+              >
+                <QrCode className="h-3.5 w-3.5" />
+                <span>Подключить QR</span>
+              </button>
+            </>
+          )}
         </div>
       )}
 

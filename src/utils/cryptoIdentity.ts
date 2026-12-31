@@ -141,3 +141,48 @@ export async function decodeHandshakePayload(token: string): Promise<HandshakePa
   }
   return parsed;
 }
+
+export function generateSharedSecretHex(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes).toLowerCase();
+}
+
+export async function encodeInvitePayload(payload: {
+  v: 1;
+  t: 'invite';
+  name: string;
+  fp: string;
+  words: string;
+  secret: string;
+}): Promise<string> {
+  const rawBytes = new TextEncoder().encode(JSON.stringify(payload));
+  return 'K3R:' + uint8ToBase64Url(rawBytes);
+}
+
+export function decodeInvitePayload(token: string): {
+  v: 1;
+  t: 'invite';
+  name: string;
+  fp: string;
+  words: string;
+  secret: string;
+} {
+  const trimmed = token.trim();
+  if (!trimmed.startsWith('K3R:')) {
+    throw new Error('Неверный формат ключа контакта (нужен K3R:...).');
+  }
+  const bytes = base64UrlToUint8(trimmed.slice(4));
+  const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
+    v: 1;
+    t: 'invite';
+    name: string;
+    fp: string;
+    words: string;
+    secret: string;
+  };
+  if (!parsed || parsed.v !== 1 || parsed.t !== 'invite' || !parsed.fp || !parsed.secret) {
+    throw new Error('Повреждённые данные ключа контакта.');
+  }
+  return parsed;
+}

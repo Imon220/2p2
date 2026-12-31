@@ -26,9 +26,13 @@ export default function App() {
     setNetworkMode,
     turnConfig,
     setTurnConfig,
+    relayConfig,
+    setRelayConfig,
+    connectedRelayCount,
     handshakeStage,
     offerToken,
     answerToken,
+    inviteToken,
     handshakeError,
     activeCall,
     callError,
@@ -40,6 +44,9 @@ export default function App() {
     createOfferQR,
     acceptOfferCreateAnswer,
     completeWithAnswer,
+    createInviteQR,
+    acceptInviteQR,
+    pingContactNow,
     resetHandshake,
     sendMessage,
     sendFileMessage,
@@ -271,13 +278,18 @@ export default function App() {
             <ConnectView
               networkMode={networkMode}
               onChangeNetworkMode={setNetworkMode}
+              relayEnabled={relayConfig.enabled}
+              connectedRelayCount={connectedRelayCount}
               handshakeStage={handshakeStage}
               offerToken={offerToken}
               answerToken={answerToken}
+              inviteToken={inviteToken}
               handshakeError={handshakeError}
               onCreateOffer={createOfferQR}
               onAcceptOffer={acceptOfferCreateAnswer}
               onCompleteAnswer={completeWithAnswer}
+              onCreateInvite={createInviteQR}
+              onAcceptInvite={acceptInviteQR}
               onReset={resetHandshake}
             />
           )}
@@ -286,10 +298,13 @@ export default function App() {
             <IdentityView
               identity={identity}
               turnConfig={turnConfig}
+              relayConfig={relayConfig}
+              connectedRelayCount={connectedRelayCount}
               isDark={isDark}
               onToggleTheme={() => setIsDark((prev) => !prev)}
               onUpdateName={updateDisplayName}
               onUpdateTurnConfig={setTurnConfig}
+              onUpdateRelayConfig={setRelayConfig}
               onRegenerateKey={regenerateKeyPair}
             />
           )}
@@ -299,6 +314,8 @@ export default function App() {
               contact={selectedContact}
               messages={messagesByContact[selectedContact.id] || []}
               status={connectionStatuses[selectedContact.id] || 'disconnected'}
+              relayEnabled={relayConfig.enabled && networkMode === 'internet'}
+              connectedRelayCount={connectedRelayCount}
               externalCallError={callError}
               onDismissCallError={() => setCallError('')}
               onBack={() => setSelectedContactId(null)}
@@ -307,6 +324,7 @@ export default function App() {
                 sendFileMessage(selectedContact.id, file, kind, durationSec)
               }
               onStartCall={(mode) => startCall(selectedContact.id, mode)}
+              onReconnect={() => pingContactNow(selectedContact.id)}
               onOpenConnect={() => setActiveTab('connect')}
               onDeleteContact={() => {
                 deleteContact(selectedContact.id);

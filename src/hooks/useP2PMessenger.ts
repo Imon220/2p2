@@ -8,13 +8,23 @@ import type {
   HandshakeStage,
   Identity,
   NetworkMode,
+  RelayConfig,
   TurnConfig,
 } from '../types';
 import {
   decodeHandshakePayload,
+  decodeInvitePayload,
   encodeHandshakePayload,
+  encodeInvitePayload,
   generateIdentity,
+  generateSharedSecretHex,
 } from '../utils/cryptoIdentity';
+import {
+  DEFAULT_NOSTR_RELAYS,
+  NostrSignalingClient,
+  parseRelayList,
+  type RelaySignal,
+} from '../utils/nostrSignaling';
 import {
   CHUNK_SIZE_BYTES,
   MAX_FILE_SIZE_BYTES,
@@ -30,12 +40,18 @@ const STORAGE_CONTACTS = 'klyuch_contacts_v1';
 const STORAGE_MESSAGES = 'klyuch_messages_v1';
 const STORAGE_NET_MODE = 'klyuch_network_mode_v1';
 const STORAGE_TURN = 'klyuch_turn_v1';
+const STORAGE_RELAY = 'klyuch_relay_v1';
 
 const DEFAULT_TURN_CONFIG: TurnConfig = {
   enabled: false,
   urls: '',
   username: '',
   credential: '',
+};
+
+const DEFAULT_RELAY_CONFIG: RelayConfig = {
+  enabled: true,
+  relays: DEFAULT_NOSTR_RELAYS.join('\n'),
 };
 
 type DataPacket =
@@ -82,6 +98,7 @@ interface PeerSession {
   remoteStream: MediaStream;
   pendingOfferSdp?: string;
   contactId?: string;
+  relaySecret?: string;
   pingTimer?: number;
   lastPongAt?: number;
 }
@@ -186,10 +203,16 @@ export function useP2PMessenger() {
   const [turnConfig, setTurnConfig] = useState<TurnConfig>(() =>
     loadJson<TurnConfig>(STORAGE_TURN, DEFAULT_TURN_CONFIG)
   );
+  const [relayConfig, setRelayConfig] = useState<RelayConfig>(() =>
+    loadJson<RelayConfig>(STORAGE_RELAY, DEFAULT_RELAY_CONFIG)
+  );
+  const [connectedRelayCount, setConnectedRelayCount] = useState<number>(0);
   const [connectionStatuses, setConnectionStatuses] = useState<Record<string, ConnectionStatus>>({});
   const [handshakeStage, setHandshakeStage] = useState<HandshakeStage>('idle');
   const [offerToken, setOfferToken] = useState<string>('');
   const [answerToken, setAnswerToken] = useState<string>('');
+  const [inviteToken, setInviteToken] = useState<string>('');
+  const [pendingInviteSecret, setPendingInviteSecret] = useState<string>('');
   const [handshakeError, setHandshakeError] = useState<string>('');
   const [activeCall, setActiveCall] = useState<ActiveCall | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -202,11 +225,19 @@ export function useP2PMessenger() {
   const activeCallRef = useRef<ActiveCall | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const identityRef = useRef<Identity | null>(identity);
+  const contactsRef = useRef<Contact[]>(contacts);
+  const networkModeRef = useRef<NetworkMode>(networkMode);
+  const turnConfigRef = useRef<TurnConfig>(turnConfig);
+  const relayConfigRef = useRef<RelayConfig>(relayConfig);
   const messagesRef = useRef<Record<string, ChatMessage[]>>(messagesByContact);
   const disconnectTimersRef = useRef<Map<string, number>>(new Map());
   const handshakeTimerRef = useRef<number | null>(null);
   const switchingCameraRef = useRef(false);
   const incomingTransfersRef = useRef<Map<string, IncomingTransfer>>(new Map());
+  const nostrRef = useRef<NostrSignalingClient | null>(null);
+  const pendingInviteSecretRef = useRef<string>('');
+  const negotiatingPeersRef = useRef<Map<string, number>>(new Map());
+  const lastHereReplyRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     messagesRef.current = messagesByContact;
@@ -219,6 +250,26 @@ export function useP2PMessenger() {
   useEffect(() => {
     identityRef.current = identity;
   }, [identity]);
+
+  useEffect(() => {
+    contactsRef.current = contacts;
+  }, [contacts]);
+
+  useEffect(() => {
+    networkModeRef.current = networkMode;
+  }, [networkMode]);
+
+  useEffect(() => {
+    turnConfigRef.current = turnConfig;
+  }, [turnConfig]);
+
+  useEffect(() => {
+    relayConfigRef.current = relayConfig;
+  }, [relayConfig]);
+
+  useEffect(() => {
+    pendingInviteSecretRef.current = pendingInviteSecret;
+  }, [pendingInviteSecret]);
 
   useEffect(() => {
     if (!identity) {
@@ -282,8 +333,24 @@ export function useP2PMessenger() {
     }
   }, [turnConfig]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_RELAY, JSON.stringify(relayConfig));
+    } catch {
+      // ignore
+    }
+  }, [relayConfig]);
+
   const upsertContact = useCallback(
-    (fp: string, name: string, words: string, lastMsg?: string, ts?: number, incrementUnread = false) => {
+    (
+      fp: string,
+      name: string,
+      words: string,
+      lastMsg?: string,
+      ts?: number,
+      incrementUnread = false,
+      relaySecret?: string
+    ) => {
       setContacts((prev) => {
         const existing = prev.find((c) => c.id === fp);
         if (existing) {
@@ -297,6 +364,7 @@ export function useP2PMessenger() {
                     lastMessage: lastMsg ?? c.lastMessage,
                     lastTimestamp: ts ?? c.lastTimestamp,
                     unreadCount: incrementUnread ? c.unreadCount + 1 : c.unreadCount,
+                    relaySecret: relaySecret || c.relaySecret,
                   }
                 : c
             )
@@ -311,6 +379,7 @@ export function useP2PMessenger() {
           lastTimestamp: ts,
           unreadCount: incrementUnread ? 1 : 0,
           addedAt: Date.now(),
+          relaySecret,
         };
         return [next, ...prev];
       });
@@ -739,18 +808,33 @@ export function useP2PMessenger() {
   );
 
   const wirePeerConnection = useCallback(
-    (pc: RTCPeerConnection, knownContactId?: string): PeerSession => {
+    (pc: RTCPeerConnection, knownContactId?: string, relaySecret?: string): PeerSession => {
       const session: PeerSession = {
         pc,
         dc: null,
         remoteStream: new MediaStream(),
         contactId: knownContactId,
+        relaySecret,
       };
 
       pc.onicecandidate = (ev) => {
-        if (ev.candidate && session.dc && session.dc.readyState === 'open') {
+        if (!ev.candidate) return;
+        if (session.dc && session.dc.readyState === 'open') {
           const pkt: DataPacket = { type: 'ice', candidate: ev.candidate.toJSON() };
           session.dc.send(JSON.stringify(pkt));
+        } else if (
+          session.relaySecret &&
+          session.contactId &&
+          identityRef.current &&
+          nostrRef.current
+        ) {
+          nostrRef.current.publish(session.relaySecret, {
+            t: 'ice',
+            from: identityRef.current.fingerprint,
+            to: session.contactId,
+            cand: ev.candidate.toJSON(),
+            ts: Date.now(),
+          });
         }
       };
 
@@ -822,8 +906,9 @@ export function useP2PMessenger() {
         pendingOfferSessionRef.current = null;
       }
 
+      const secret = generateSharedSecretHex();
       const pc = new RTCPeerConnection(getIceConfig(networkMode, turnConfig));
-      const session = wirePeerConnection(pc);
+      const session = wirePeerConnection(pc, undefined, secret);
       pendingOfferSessionRef.current = session;
 
       const dc = pc.createDataChannel('klyuch', { ordered: true });
@@ -843,6 +928,7 @@ export function useP2PMessenger() {
         words: me.safetyWords,
         sdp: finalSdp,
         ice,
+        secret,
       };
       const encoded = await encodeHandshakePayload(payload);
       setOfferToken(encoded);
@@ -872,10 +958,11 @@ export function useP2PMessenger() {
           existing.pc.close();
         }
 
+        const sharedSecret = offerData.secret || generateSharedSecretHex();
         const pc = new RTCPeerConnection(getIceConfig(networkMode, turnConfig));
-        const session = wirePeerConnection(pc, offerData.fp);
+        const session = wirePeerConnection(pc, offerData.fp, sharedSecret);
         sessionsRef.current.set(offerData.fp, session);
-        upsertContact(offerData.fp, offerData.name, offerData.words);
+        upsertContact(offerData.fp, offerData.name, offerData.words, undefined, undefined, false, sharedSecret);
         setConnectionStatuses((prev) => ({ ...prev, [offerData.fp]: 'connecting' }));
 
         pc.ondatachannel = (ev) => {
@@ -901,6 +988,7 @@ export function useP2PMessenger() {
           words: me.safetyWords,
           sdp: finalSdp,
           ice,
+          secret: sharedSecret,
         };
         const encoded = await encodeHandshakePayload(payload);
         setAnswerToken(encoded);
@@ -928,9 +1016,11 @@ export function useP2PMessenger() {
           throw new Error('Сначала создайте QR-приглашение на этом устройстве.');
         }
 
+        const sharedSecret = answerData.secret || session.relaySecret;
         session.contactId = answerData.fp;
+        session.relaySecret = sharedSecret;
         sessionsRef.current.set(answerData.fp, session);
-        upsertContact(answerData.fp, answerData.name, answerData.words);
+        upsertContact(answerData.fp, answerData.name, answerData.words, undefined, undefined, false, sharedSecret);
         setConnectionStatuses((prev) => ({ ...prev, [answerData.fp]: 'connecting' }));
 
         await session.pc.setRemoteDescription({ type: 'answer', sdp: answerData.sdp });
@@ -957,6 +1047,79 @@ export function useP2PMessenger() {
     [clearHandshakeTimer, upsertContact]
   );
 
+  const createInviteQR = useCallback(async () => {
+    const me = identityRef.current;
+    if (!me) return;
+    setHandshakeError('');
+    setInviteToken('');
+    try {
+      const secret = generateSharedSecretHex();
+      const encoded = await encodeInvitePayload({
+        v: 1,
+        t: 'invite',
+        name: me.displayName,
+        fp: me.fingerprint,
+        words: me.safetyWords,
+        secret,
+      });
+      setPendingInviteSecret(secret);
+      setInviteToken(encoded);
+      setHandshakeStage('offer-ready');
+    } catch (err) {
+      setHandshakeStage('idle');
+      setHandshakeError(err instanceof Error ? err.message : 'Не удалось создать авто-QR.');
+    }
+  }, []);
+
+  const acceptInviteQR = useCallback(
+    async (rawToken: string) => {
+      const me = identityRef.current;
+      if (!me) return;
+      setHandshakeError('');
+      try {
+        const invite = decodeInvitePayload(rawToken);
+        if (invite.fp === me.fingerprint) {
+          throw new Error('Вы отсканировали свой собственный QR-код.');
+        }
+        upsertContact(invite.fp, invite.name, invite.words, undefined, undefined, false, invite.secret);
+        setConnectionStatuses((prev) => ({ ...prev, [invite.fp]: 'connecting' }));
+        setHandshakeStage('idle');
+        setLastConnectedContactId(invite.fp);
+
+        if (nostrRef.current) {
+          nostrRef.current.publish(invite.secret, {
+            t: 'here',
+            from: me.fingerprint,
+            name: me.displayName,
+            words: me.safetyWords,
+            ts: Date.now(),
+          });
+        }
+      } catch (err) {
+        setHandshakeError(err instanceof Error ? err.message : 'Ошибка чтения QR-кода контакта.');
+      }
+    },
+    [upsertContact]
+  );
+
+  const pingContactNow = useCallback((contactId: string) => {
+    const me = identityRef.current;
+    const contact = contactsRef.current.find((c) => c.id === contactId);
+    if (!me || !contact?.relaySecret) return;
+    negotiatingPeersRef.current.delete(contactId);
+    setConnectionStatuses((prev) => ({
+      ...prev,
+      [contactId]: sessionsRef.current.get(contactId)?.dc?.readyState === 'open' ? 'connected' : 'connecting',
+    }));
+    nostrRef.current?.publish(contact.relaySecret, {
+      t: 'here',
+      from: me.fingerprint,
+      name: me.displayName,
+      words: me.safetyWords,
+      ts: Date.now(),
+    });
+  }, []);
+
   const resetHandshake = useCallback(() => {
     clearHandshakeTimer();
     if (pendingOfferSessionRef.current) {
@@ -965,9 +1128,286 @@ export function useP2PMessenger() {
     }
     setOfferToken('');
     setAnswerToken('');
+    setInviteToken('');
+    setPendingInviteSecret('');
     setHandshakeError('');
     setHandshakeStage('idle');
   }, [clearHandshakeTimer]);
+
+  // Build stable subscription key so contact message updates never reset relay sockets
+  const roomSecretsKey = Array.from(
+    new Set([
+      ...contacts.map((c) => c.relaySecret).filter((s): s is string => Boolean(s)),
+      ...(pendingInviteSecret ? [pendingInviteSecret] : []),
+    ])
+  )
+    .sort()
+    .join(',');
+
+  const myFingerprint = identity?.fingerprint || '';
+
+  // Decentralized encrypted Nostr signaling bus for automatic P2P reconnection
+  useEffect(() => {
+    const shouldRun =
+      networkMode === 'internet' &&
+      relayConfig.enabled &&
+      Boolean(myFingerprint) &&
+      roomSecretsKey.length > 0;
+
+    if (!shouldRun) {
+      nostrRef.current?.destroy();
+      nostrRef.current = null;
+      setConnectedRelayCount(0);
+      return;
+    }
+
+    const client = nostrRef.current ?? new NostrSignalingClient();
+    nostrRef.current = client;
+
+    const secrets = roomSecretsKey.split(',').filter(Boolean);
+    const relays = parseRelayList(relayConfig.relays);
+
+    const publishHereForDisconnected = () => {
+      const me = identityRef.current;
+      if (!me || !nostrRef.current) return;
+      const payload: RelaySignal = {
+        t: 'here',
+        from: me.fingerprint,
+        name: me.displayName,
+        words: me.safetyWords,
+        ts: Date.now(),
+      };
+
+      const targetSecrets = new Set<string>();
+      contactsRef.current.forEach((c) => {
+        if (!c.relaySecret) return;
+        const sess = sessionsRef.current.get(c.id);
+        if (sess?.dc?.readyState === 'open') return;
+        targetSecrets.add(c.relaySecret);
+      });
+      if (pendingInviteSecretRef.current) {
+        targetSecrets.add(pendingInviteSecretRef.current);
+      }
+
+      targetSecrets.forEach((sec) => {
+        nostrRef.current?.publish(sec, payload);
+      });
+    };
+
+    const handleSignal = async (relaySecret: string, signal: RelaySignal) => {
+      const me = identityRef.current;
+      if (!me || signal.from === me.fingerprint) return;
+
+      const peerFp = signal.from;
+      const existingSession = sessionsRef.current.get(peerFp);
+      const isAlreadyOpen = existingSession?.dc?.readyState === 'open';
+
+      if (signal.t === 'here') {
+        const matchedInvite = pendingInviteSecretRef.current === relaySecret;
+        upsertContact(peerFp, signal.name, signal.words, undefined, undefined, false, relaySecret);
+        if (matchedInvite) {
+          setPendingInviteSecret('');
+          setInviteToken('');
+          setHandshakeStage('idle');
+          setLastConnectedContactId(peerFp);
+        }
+
+        if (isAlreadyOpen) return;
+
+        // Deterministic initiator avoids WebRTC offer glare
+        const isInitiator = me.fingerprint > peerFp;
+        if (isInitiator) {
+          const lastAttempt = negotiatingPeersRef.current.get(peerFp) || 0;
+          if (Date.now() - lastAttempt < 8000) return;
+          negotiatingPeersRef.current.set(peerFp, Date.now());
+
+          try {
+            if (existingSession) {
+              if (existingSession.pingTimer !== undefined) {
+                window.clearInterval(existingSession.pingTimer);
+              }
+              existingSession.pc.close();
+            }
+
+            const pc = new RTCPeerConnection(getIceConfig(networkModeRef.current, turnConfigRef.current));
+            const session = wirePeerConnection(pc, peerFp, relaySecret);
+            sessionsRef.current.set(peerFp, session);
+            setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'connecting' }));
+
+            const dc = pc.createDataChannel('klyuch', { ordered: true });
+            wireDataChannel(session, dc, peerFp);
+
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            const rawIce = await collectIceCandidates(pc, 1500);
+            const finalSdp = pc.localDescription?.sdp || offer.sdp || '';
+            const ice = filterExtraCandidates(finalSdp, rawIce);
+
+            await nostrRef.current?.publish(relaySecret, {
+              t: 'offer',
+              from: me.fingerprint,
+              to: peerFp,
+              sdp: finalSdp,
+              ice,
+              ts: Date.now(),
+            });
+          } catch {
+            negotiatingPeersRef.current.delete(peerFp);
+          }
+        } else {
+          // Non-initiator gently reminds initiator that it is online (throttled)
+          const lastReply = lastHereReplyRef.current.get(peerFp) || 0;
+          if (Date.now() - lastReply < 4000) return;
+          lastHereReplyRef.current.set(peerFp, Date.now());
+          await nostrRef.current?.publish(relaySecret, {
+            t: 'here',
+            from: me.fingerprint,
+            name: me.displayName,
+            words: me.safetyWords,
+            ts: Date.now(),
+          });
+        }
+        return;
+      }
+
+      if (signal.to !== me.fingerprint) return;
+
+      if (signal.t === 'offer') {
+        if (isAlreadyOpen) return;
+        const matchedInvite = pendingInviteSecretRef.current === relaySecret;
+        if (matchedInvite) {
+          setPendingInviteSecret('');
+          setInviteToken('');
+          setHandshakeStage('idle');
+        }
+
+        const lastAttempt = negotiatingPeersRef.current.get(peerFp) || 0;
+        if (Date.now() - lastAttempt < 2500) return;
+        negotiatingPeersRef.current.set(peerFp, Date.now());
+
+        try {
+          if (existingSession) {
+            if (existingSession.pingTimer !== undefined) {
+              window.clearInterval(existingSession.pingTimer);
+            }
+            existingSession.pc.close();
+          }
+
+          const pc = new RTCPeerConnection(getIceConfig(networkModeRef.current, turnConfigRef.current));
+          const session = wirePeerConnection(pc, peerFp, relaySecret);
+          sessionsRef.current.set(peerFp, session);
+          setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'connecting' }));
+
+          pc.ondatachannel = (ev) => {
+            wireDataChannel(session, ev.channel, peerFp);
+          };
+
+          await pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+          for (const cand of signal.ice) {
+            await pc.addIceCandidate({ candidate: cand, sdpMid: '0', sdpMLineIndex: 0 }).catch(() => {});
+          }
+
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          const rawIce = await collectIceCandidates(pc, 1500);
+          const finalSdp = pc.localDescription?.sdp || answer.sdp || '';
+          const ice = filterExtraCandidates(finalSdp, rawIce);
+
+          await nostrRef.current?.publish(relaySecret, {
+            t: 'answer',
+            from: me.fingerprint,
+            to: peerFp,
+            sdp: finalSdp,
+            ice,
+            ts: Date.now(),
+          });
+        } catch {
+          negotiatingPeersRef.current.delete(peerFp);
+        }
+        return;
+      }
+
+      if (signal.t === 'answer') {
+        const session = sessionsRef.current.get(peerFp);
+        if (!session || session.pc.signalingState !== 'have-local-offer') return;
+        try {
+          await session.pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
+          for (const cand of signal.ice) {
+            await session.pc.addIceCandidate({ candidate: cand, sdpMid: '0', sdpMLineIndex: 0 }).catch(() => {});
+          }
+        } catch {
+          // ignore stale answer
+        }
+        return;
+      }
+
+      if (signal.t === 'ice') {
+        const session = sessionsRef.current.get(peerFp);
+        if (!session) return;
+        await session.pc.addIceCandidate(signal.cand).catch(() => {});
+      }
+    };
+
+    let active = true;
+    client.subscribe(relays, secrets, (secret, signal) => {
+      if (!active) return;
+      void handleSignal(secret, signal);
+    });
+
+    const initialTimer = window.setTimeout(() => {
+      if (!active) return;
+      setConnectedRelayCount(client.getConnectedRelayCount());
+      publishHereForDisconnected();
+    }, 1200);
+
+    const statusPoll = window.setInterval(() => {
+      if (!active) return;
+      setConnectedRelayCount(client.getConnectedRelayCount());
+    }, 3500);
+
+    const heartbeat = window.setInterval(() => {
+      if (!active) return;
+      publishHereForDisconnected();
+    }, 10000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        publishHereForDisconnected();
+      }
+    };
+    const onOnline = () => {
+      publishHereForDisconnected();
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+
+    return () => {
+      active = false;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(statusPoll);
+      window.clearInterval(heartbeat);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [
+    myFingerprint,
+    networkMode,
+    relayConfig.enabled,
+    relayConfig.relays,
+    roomSecretsKey,
+    upsertContact,
+    wireDataChannel,
+    wirePeerConnection,
+  ]);
+
+  // Destroy Nostr relay pool on hook unmount
+  useEffect(() => {
+    return () => {
+      nostrRef.current?.destroy();
+      nostrRef.current = null;
+    };
+  }, []);
 
   const sendMessage = useCallback(
     (contactId: string, text: string) => {
@@ -1391,9 +1831,13 @@ export function useP2PMessenger() {
     setNetworkMode,
     turnConfig,
     setTurnConfig,
+    relayConfig,
+    setRelayConfig,
+    connectedRelayCount,
     handshakeStage,
     offerToken,
     answerToken,
+    inviteToken,
     handshakeError,
     activeCall,
     callError,
@@ -1405,6 +1849,9 @@ export function useP2PMessenger() {
     createOfferQR,
     acceptOfferCreateAnswer,
     completeWithAnswer,
+    createInviteQR,
+    acceptInviteQR,
+    pingContactNow,
     resetHandshake,
     sendMessage,
     sendFileMessage,

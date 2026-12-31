@@ -1,25 +1,32 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, KeyRound, Moon, RefreshCw, Server, Sun } from 'lucide-react';
-import type { Identity, TurnConfig } from '../types';
+import { Check, Copy, KeyRound, Moon, Radio, RefreshCw, Server, Sun } from 'lucide-react';
+import type { Identity, RelayConfig, TurnConfig } from '../types';
+import { DEFAULT_NOSTR_RELAYS } from '../utils/nostrSignaling';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface IdentityViewProps {
   identity: Identity;
   turnConfig: TurnConfig;
+  relayConfig: RelayConfig;
+  connectedRelayCount: number;
   isDark: boolean;
   onToggleTheme: () => void;
   onUpdateName: (name: string) => void;
   onUpdateTurnConfig: (cfg: TurnConfig) => void;
+  onUpdateRelayConfig: (cfg: RelayConfig) => void;
   onRegenerateKey: () => void;
 }
 
 export const IdentityView: React.FC<IdentityViewProps> = ({
   identity,
   turnConfig,
+  relayConfig,
+  connectedRelayCount,
   isDark,
   onToggleTheme,
   onUpdateName,
   onUpdateTurnConfig,
+  onUpdateRelayConfig,
   onRegenerateKey,
 }) => {
   const [nameInput, setNameInput] = useState(identity.displayName);
@@ -30,6 +37,9 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   const [turnDraft, setTurnDraft] = useState<TurnConfig>(turnConfig);
   const [savedTurn, setSavedTurn] = useState(false);
 
+  const [relayDraft, setRelayDraft] = useState<RelayConfig>(relayConfig);
+  const [savedRelay, setSavedRelay] = useState(false);
+
   useEffect(() => {
     setNameInput(identity.displayName);
   }, [identity.displayName]);
@@ -37,6 +47,10 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   useEffect(() => {
     setTurnDraft(turnConfig);
   }, [turnConfig]);
+
+  useEffect(() => {
+    setRelayDraft(relayConfig);
+  }, [relayConfig]);
 
   const handleSaveName = (e: React.FormEvent) => {
     e.preventDefault();
@@ -55,6 +69,16 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
     });
     setSavedTurn(true);
     window.setTimeout(() => setSavedTurn(false), 1800);
+  };
+
+  const handleSaveRelay = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = relayDraft.relays.trim() || DEFAULT_NOSTR_RELAYS.join('\n');
+    const next = { enabled: relayDraft.enabled, relays: cleaned };
+    setRelayDraft(next);
+    onUpdateRelayConfig(next);
+    setSavedRelay(true);
+    window.setTimeout(() => setSavedRelay(false), 1800);
   };
 
   const handleCopyFp = async () => {
@@ -250,6 +274,87 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
             >
               {savedTurn ? 'TURN сохранён' : 'Сохранить TURN'}
             </button>
+          </div>
+        )}
+      </form>
+
+      {/* Decentralized Nostr Signaling Relays */}
+      <form
+        onSubmit={handleSaveRelay}
+        className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 space-y-4"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <Radio className="mt-0.5 h-5 w-5 shrink-0 text-teal-700 dark:text-teal-400" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Nostr-реле для авто-подключения
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Позволяет сопряжённым телефонам находить друг друга без повторного QR. Все сигналы шифруются ключом AES-256-GCM.
+                {relayDraft.enabled ? ` Активных реле: ${connectedRelayCount}.` : ''}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={relayDraft.enabled}
+            onClick={() => {
+              const next = { ...relayDraft, enabled: !relayDraft.enabled };
+              setRelayDraft(next);
+              onUpdateRelayConfig(next);
+            }}
+            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
+              relayDraft.enabled ? 'bg-teal-600' : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                relayDraft.enabled ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        {relayDraft.enabled && (
+          <div className="space-y-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+            <div>
+              <label
+                htmlFor="nostr-relays-input"
+                className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
+              >
+                Адреса реле (wss://, по одному в строке)
+              </label>
+              <textarea
+                id="nostr-relays-input"
+                rows={3}
+                value={relayDraft.relays}
+                onChange={(e) => setRelayDraft({ ...relayDraft, relays: e.target.value })}
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                className="min-h-[44px] rounded-xl bg-teal-700 px-5 py-2 text-xs font-semibold text-white transition hover:bg-teal-600"
+              >
+                {savedRelay ? 'Реле сохранены' : 'Сохранить реле'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = { ...relayDraft, relays: DEFAULT_NOSTR_RELAYS.join('\n') };
+                  setRelayDraft(next);
+                  onUpdateRelayConfig(next);
+                }}
+                className="min-h-[44px] rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                По умолчанию
+              </button>
+            </div>
           </div>
         )}
       </form>

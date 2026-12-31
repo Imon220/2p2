@@ -99,6 +99,7 @@ interface PeerSession {
   pendingOfferSdp?: string;
   contactId?: string;
   relaySecret?: string;
+  pendingIce: RTCIceCandidateInit[];
   pingTimer?: number;
   lastPongAt?: number;
 }
@@ -203,9 +204,18 @@ export function useP2PMessenger() {
   const [turnConfig, setTurnConfig] = useState<TurnConfig>(() =>
     loadJson<TurnConfig>(STORAGE_TURN, DEFAULT_TURN_CONFIG)
   );
-  const [relayConfig, setRelayConfig] = useState<RelayConfig>(() =>
-    loadJson<RelayConfig>(STORAGE_RELAY, DEFAULT_RELAY_CONFIG)
-  );
+  const [relayConfig, setRelayConfig] = useState<RelayConfig>(() => {
+    const stored = loadJson<RelayConfig>(STORAGE_RELAY, DEFAULT_RELAY_CONFIG);
+    // Upgrade legacy default list containing dead/slow wss://nos.lol automatically
+    if (
+      stored.relays &&
+      stored.relays.includes('wss://nos.lol') &&
+      !stored.relays.includes('wss://offchain.pub')
+    ) {
+      return { ...stored, relays: DEFAULT_NOSTR_RELAYS.join('\n') };
+    }
+    return stored;
+  });
   const [connectedRelayCount, setConnectedRelayCount] = useState<number>(0);
   const [connectionStatuses, setConnectionStatuses] = useState<Record<string, ConnectionStatus>>({});
   const [handshakeStage, setHandshakeStage] = useState<HandshakeStage>('idle');
@@ -231,6 +241,7 @@ export function useP2PMessenger() {
   const relayConfigRef = useRef<RelayConfig>(relayConfig);
   const messagesRef = useRef<Record<string, ChatMessage[]>>(messagesByContact);
   const disconnectTimersRef = useRef<Map<string, number>>(new Map());
+  const connectTimersRef = useRef<Map<string, number>>(new Map());
   const handshakeTimerRef = useRef<number | null>(null);
   const switchingCameraRef = useRef(false);
   const incomingTransfersRef = useRef<Map<string, IncomingTransfer>>(new Map());
@@ -304,7 +315,10 @@ export function useP2PMessenger() {
       const sanitized: Record<string, ChatMessage[]> = {};
       for (const [cid, list] of Object.entries(messagesByContact)) {
         sanitized[cid] = list.slice(-200).map((m) => {
-          if (m.mediaDataUrl && m.mediaDataUrl.length > 180_000) {
+          if (
+            m.mediaDataUrl &&
+            (m.mediaDataUrl.length > 180_000 || m.mediaDataUrl.startsWith('blob:'))
+          ) {
             const { mediaDataUrl: _drop, ...rest } = m;
             return { ...rest, transferProgress: undefined };
           }
@@ -427,6 +441,31 @@ export function useP2PMessenger() {
     }
   }, []);
 
+  const clearConnectTimer = useCallback((contactId: string) => {
+    const timer = connectTimersRef.current.get(contactId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      connectTimersRef.current.delete(contactId);
+    }
+  }, []);
+
+  const scheduleConnectTimeout = useCallback(
+    (contactId: string, timeoutMs = 14000) => {
+      clearConnectTimer(contactId);
+      const timer = window.setTimeout(() => {
+        connectTimersRef.current.delete(contactId);
+        const sess = sessionsRef.current.get(contactId);
+        if (sess?.dc?.readyState === 'open') return;
+        negotiatingPeersRef.current.delete(contactId);
+        setConnectionStatuses((prev) =>
+          prev[contactId] === 'connecting' ? { ...prev, [contactId]: 'disconnected' } : prev
+        );
+      }, timeoutMs);
+      connectTimersRef.current.set(contactId, timer);
+    },
+    [clearConnectTimer]
+  );
+
   const cleanupCallMedia = useCallback((contactId?: string) => {
     stopRingtone();
     if (localStreamRef.current) {
@@ -535,9 +574,13 @@ export function useP2PMessenger() {
             return;
           }
           // Detect dead/sleeping peer tab promptly after ~45s of silence
-          if (session.lastPongAt && Date.now() - session.lastPongAt > 45000) {
+          if (session.contactId && sessionsRef.current.get(session.contactId) !== session) {
             stopKeepalive();
-            if (session.contactId) {
+            return;
+          }
+          if (session.lastPongAt && Date.now() - session.lastPongAt > 45000 && dc.bufferedAmount === 0) {
+            stopKeepalive();
+            if (session.contactId && sessionsRef.current.get(session.contactId) === session) {
               setConnectionStatuses((prev) => ({ ...prev, [session.contactId!]: 'disconnected' }));
             }
             return;
@@ -565,6 +608,7 @@ export function useP2PMessenger() {
         }
         if (session.contactId) {
           clearDisconnectTimer(session.contactId);
+          clearConnectTimer(session.contactId);
           sessionsRef.current.set(session.contactId, session);
           setConnectionStatuses((prev) => ({ ...prev, [session.contactId!]: 'connected' }));
           setLastConnectedContactId(session.contactId);
@@ -576,7 +620,10 @@ export function useP2PMessenger() {
       dc.onclose = () => {
         stopKeepalive();
         if (session.contactId) {
+          // Ignore close events from stale/replaced sessions so a live reconnect stays green
+          if (sessionsRef.current.get(session.contactId) !== session) return;
           clearDisconnectTimer(session.contactId);
+          clearConnectTimer(session.contactId);
           setConnectionStatuses((prev) => ({ ...prev, [session.contactId!]: 'disconnected' }));
           if (activeCallRef.current?.contactId === session.contactId) {
             finishCallLocally('ended');
@@ -603,6 +650,7 @@ export function useP2PMessenger() {
           if (packet.type === 'hello') {
             clearHandshakeTimer();
             clearDisconnectTimer(packet.fp);
+            clearConnectTimer(packet.fp);
             session.lastPongAt = Date.now();
             session.contactId = packet.fp;
             sessionsRef.current.set(packet.fp, session);
@@ -687,6 +735,7 @@ export function useP2PMessenger() {
           }
 
           if (packet.type === 'file-chunk') {
+            session.lastPongAt = Date.now();
             const transfer = incomingTransfersRef.current.get(packet.id);
             if (!transfer) return;
             if (transfer.chunks[packet.index] === undefined) {
@@ -707,6 +756,7 @@ export function useP2PMessenger() {
           }
 
           if (packet.type === 'file-end') {
+            session.lastPongAt = Date.now();
             const transfer = incomingTransfersRef.current.get(packet.id);
             if (!transfer) return;
             incomingTransfersRef.current.delete(packet.id);
@@ -718,8 +768,8 @@ export function useP2PMessenger() {
               const arr = base64ToUint8Array(b64);
               parts.push(arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength) as ArrayBuffer);
             }
-            const blob = new Blob(parts, { type: transfer.mime });
-            const dataUrl = await blobToDataUrl(blob);
+            const blob = new Blob(parts, { type: transfer.mime || 'application/octet-stream' });
+            const mediaUrl = blob.size > 180_000 ? URL.createObjectURL(blob) : await blobToDataUrl(blob);
 
             playMessageChime();
             setMessagesByContact((prev) => {
@@ -728,7 +778,7 @@ export function useP2PMessenger() {
                 ...prev,
                 [cid]: list.map((m) =>
                   m.id === packet.id
-                    ? { ...m, mediaDataUrl: dataUrl, status: 'delivered', transferProgress: 100 }
+                    ? { ...m, mediaDataUrl: mediaUrl, status: 'delivered', transferProgress: 100 }
                     : m
                 ),
               };
@@ -804,7 +854,7 @@ export function useP2PMessenger() {
         }
       };
     },
-    [appendMessage, clearDisconnectTimer, clearHandshakeTimer, finishCallLocally, flushPendingMessages, upsertContact]
+    [appendMessage, clearConnectTimer, clearDisconnectTimer, clearHandshakeTimer, finishCallLocally, flushPendingMessages, upsertContact]
   );
 
   const wirePeerConnection = useCallback(
@@ -815,6 +865,7 @@ export function useP2PMessenger() {
         remoteStream: new MediaStream(),
         contactId: knownContactId,
         relaySecret,
+        pendingIce: [],
       };
 
       pc.onicecandidate = (ev) => {
@@ -859,8 +910,11 @@ export function useP2PMessenger() {
       pc.onconnectionstatechange = () => {
         const cid = session.contactId;
         if (!cid) return;
+        // Ignore state transitions from stale/replaced PeerConnections
+        if (sessionsRef.current.get(cid) !== session) return;
         if (pc.connectionState === 'connected') {
           clearDisconnectTimer(cid);
+          clearConnectTimer(cid);
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'connected' }));
         } else if (pc.connectionState === 'connecting') {
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'connecting' }));
@@ -869,6 +923,7 @@ export function useP2PMessenger() {
           if (!disconnectTimersRef.current.has(cid)) {
             const timer = window.setTimeout(() => {
               disconnectTimersRef.current.delete(cid);
+              if (sessionsRef.current.get(cid) !== session) return;
               if (pc.connectionState !== 'connected') {
                 setConnectionStatuses((prev) => ({ ...prev, [cid]: 'disconnected' }));
                 if (activeCallRef.current?.contactId === cid) {
@@ -880,6 +935,8 @@ export function useP2PMessenger() {
           }
         } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
           clearDisconnectTimer(cid);
+          clearConnectTimer(cid);
+          negotiatingPeersRef.current.delete(cid);
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'disconnected' }));
           if (activeCallRef.current?.contactId === cid) {
             finishCallLocally('ended');
@@ -889,7 +946,7 @@ export function useP2PMessenger() {
 
       return session;
     },
-    [clearDisconnectTimer, finishCallLocally]
+    [clearConnectTimer, clearDisconnectTimer, finishCallLocally]
   );
 
   const createOfferQR = useCallback(async () => {
@@ -1083,6 +1140,7 @@ export function useP2PMessenger() {
         }
         upsertContact(invite.fp, invite.name, invite.words, undefined, undefined, false, invite.secret);
         setConnectionStatuses((prev) => ({ ...prev, [invite.fp]: 'connecting' }));
+        scheduleConnectTimeout(invite.fp, 15000);
         setHandshakeStage('idle');
         setLastConnectedContactId(invite.fp);
 
@@ -1099,26 +1157,43 @@ export function useP2PMessenger() {
         setHandshakeError(err instanceof Error ? err.message : 'Ошибка чтения QR-кода контакта.');
       }
     },
-    [upsertContact]
+    [scheduleConnectTimeout, upsertContact]
   );
 
-  const pingContactNow = useCallback((contactId: string) => {
-    const me = identityRef.current;
-    const contact = contactsRef.current.find((c) => c.id === contactId);
-    if (!me || !contact?.relaySecret) return;
-    negotiatingPeersRef.current.delete(contactId);
-    setConnectionStatuses((prev) => ({
-      ...prev,
-      [contactId]: sessionsRef.current.get(contactId)?.dc?.readyState === 'open' ? 'connected' : 'connecting',
-    }));
-    nostrRef.current?.publish(contact.relaySecret, {
-      t: 'here',
-      from: me.fingerprint,
-      name: me.displayName,
-      words: me.safetyWords,
-      ts: Date.now(),
-    });
-  }, []);
+  const pingContactNow = useCallback(
+    (contactId: string) => {
+      const me = identityRef.current;
+      const contact = contactsRef.current.find((c) => c.id === contactId);
+      if (!me || !contact?.relaySecret) return;
+
+      const existing = sessionsRef.current.get(contactId);
+      if (existing?.dc?.readyState === 'open') {
+        setConnectionStatuses((prev) => ({ ...prev, [contactId]: 'connected' }));
+        return;
+      }
+
+      // Close stale failed/stuck connection so a fresh negotiation can succeed immediately
+      if (existing && (existing.pc.connectionState === 'failed' || existing.pc.connectionState === 'closed' || existing.pc.connectionState === 'disconnected')) {
+        if (existing.pingTimer !== undefined) window.clearInterval(existing.pingTimer);
+        existing.pc.close();
+        sessionsRef.current.delete(contactId);
+      }
+
+      negotiatingPeersRef.current.delete(contactId);
+      lastHereReplyRef.current.delete(contactId);
+      setConnectionStatuses((prev) => ({ ...prev, [contactId]: 'connecting' }));
+      scheduleConnectTimeout(contactId, 12000);
+
+      nostrRef.current?.publish(contact.relaySecret, {
+        t: 'here',
+        from: me.fingerprint,
+        name: me.displayName,
+        words: me.safetyWords,
+        ts: Date.now(),
+      });
+    },
+    [scheduleConnectTimeout]
+  );
 
   const resetHandshake = useCallback(() => {
     clearHandshakeTimer();
@@ -1166,6 +1241,14 @@ export function useP2PMessenger() {
 
     const secrets = roomSecretsKey.split(',').filter(Boolean);
     const relays = parseRelayList(relayConfig.relays);
+
+    const flushPendingIce = async (session: PeerSession) => {
+      if (!session.pc.remoteDescription || session.pendingIce.length === 0) return;
+      const queued = session.pendingIce.splice(0, session.pendingIce.length);
+      for (const cand of queued) {
+        await session.pc.addIceCandidate(cand).catch(() => {});
+      }
+    };
 
     const publishHereForDisconnected = () => {
       const me = identityRef.current;
@@ -1218,7 +1301,13 @@ export function useP2PMessenger() {
         const isInitiator = me.fingerprint > peerFp;
         if (isInitiator) {
           const lastAttempt = negotiatingPeersRef.current.get(peerFp) || 0;
-          if (Date.now() - lastAttempt < 8000) return;
+          const isActivelyConnecting =
+            existingSession &&
+            (existingSession.pc.connectionState === 'connecting' ||
+              existingSession.pc.connectionState === 'new');
+          // Do not tear down an in-progress WebRTC handshake while DTLS/ICE is still negotiating
+          if (isActivelyConnecting && Date.now() - lastAttempt < 16000) return;
+          if (!isActivelyConnecting && Date.now() - lastAttempt < 6000) return;
           negotiatingPeersRef.current.set(peerFp, Date.now());
 
           try {
@@ -1233,13 +1322,14 @@ export function useP2PMessenger() {
             const session = wirePeerConnection(pc, peerFp, relaySecret);
             sessionsRef.current.set(peerFp, session);
             setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'connecting' }));
+            scheduleConnectTimeout(peerFp, 16000);
 
             const dc = pc.createDataChannel('klyuch', { ordered: true });
             wireDataChannel(session, dc, peerFp);
 
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            const rawIce = await collectIceCandidates(pc, 1500);
+            const rawIce = await collectIceCandidates(pc, 1800);
             const finalSdp = pc.localDescription?.sdp || offer.sdp || '';
             const ice = filterExtraCandidates(finalSdp, rawIce);
 
@@ -1297,6 +1387,7 @@ export function useP2PMessenger() {
           const session = wirePeerConnection(pc, peerFp, relaySecret);
           sessionsRef.current.set(peerFp, session);
           setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'connecting' }));
+          scheduleConnectTimeout(peerFp, 16000);
 
           pc.ondatachannel = (ev) => {
             wireDataChannel(session, ev.channel, peerFp);
@@ -1306,10 +1397,11 @@ export function useP2PMessenger() {
           for (const cand of signal.ice) {
             await pc.addIceCandidate({ candidate: cand, sdpMid: '0', sdpMLineIndex: 0 }).catch(() => {});
           }
+          await flushPendingIce(session);
 
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
-          const rawIce = await collectIceCandidates(pc, 1500);
+          const rawIce = await collectIceCandidates(pc, 1800);
           const finalSdp = pc.localDescription?.sdp || answer.sdp || '';
           const ice = filterExtraCandidates(finalSdp, rawIce);
 
@@ -1335,6 +1427,7 @@ export function useP2PMessenger() {
           for (const cand of signal.ice) {
             await session.pc.addIceCandidate({ candidate: cand, sdpMid: '0', sdpMLineIndex: 0 }).catch(() => {});
           }
+          await flushPendingIce(session);
         } catch {
           // ignore stale answer
         }
@@ -1344,26 +1437,41 @@ export function useP2PMessenger() {
       if (signal.t === 'ice') {
         const session = sessionsRef.current.get(peerFp);
         if (!session) return;
+        if (!session.pc.remoteDescription) {
+          session.pendingIce.push(signal.cand);
+          return;
+        }
         await session.pc.addIceCandidate(signal.cand).catch(() => {});
       }
     };
 
     let active = true;
-    client.subscribe(relays, secrets, (secret, signal) => {
-      if (!active) return;
-      void handleSignal(secret, signal);
-    });
+    void client
+      .subscribe(relays, secrets, (secret, signal) => {
+        if (!active) return;
+        void handleSignal(secret, signal);
+      })
+      .then(() => {
+        if (!active) return;
+        publishHereForDisconnected();
+      });
 
     const initialTimer = window.setTimeout(() => {
       if (!active) return;
       setConnectedRelayCount(client.getConnectedRelayCount());
       publishHereForDisconnected();
-    }, 1200);
+    }, 1500);
+
+    const retryTimer = window.setTimeout(() => {
+      if (!active) return;
+      setConnectedRelayCount(client.getConnectedRelayCount());
+      publishHereForDisconnected();
+    }, 4000);
 
     const statusPoll = window.setInterval(() => {
       if (!active) return;
       setConnectedRelayCount(client.getConnectedRelayCount());
-    }, 3500);
+    }, 3000);
 
     const heartbeat = window.setInterval(() => {
       if (!active) return;
@@ -1385,6 +1493,7 @@ export function useP2PMessenger() {
     return () => {
       active = false;
       window.clearTimeout(initialTimer);
+      window.clearTimeout(retryTimer);
       window.clearInterval(statusPoll);
       window.clearInterval(heartbeat);
       document.removeEventListener('visibilitychange', onVisibility);
@@ -1396,6 +1505,7 @@ export function useP2PMessenger() {
     relayConfig.enabled,
     relayConfig.relays,
     roomSecretsKey,
+    scheduleConnectTimeout,
     upsertContact,
     wireDataChannel,
     wirePeerConnection,
@@ -1695,11 +1805,21 @@ export function useP2PMessenger() {
         throw new Error('Файл больше 15 МБ — уменьшите размер для прямой передачи.');
       }
 
+      // Compute safe raw chunk size under SCTP maxMessageSize (accounting for base64 + JSON overhead)
+      const sctpMax = session.pc.sctp?.maxMessageSize;
+      const chunkSize =
+        typeof sctpMax === 'number' && sctpMax > 2048
+          ? Math.min(CHUNK_SIZE_BYTES, Math.max(4096, Math.floor((sctpMax - 512) * 0.7)))
+          : CHUNK_SIZE_BYTES;
+
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const ts = Date.now();
       const buffer = await prepared.blob.arrayBuffer();
-      const totalChunks = Math.max(1, Math.ceil(buffer.byteLength / CHUNK_SIZE_BYTES));
-      const dataUrl = await blobToDataUrl(prepared.blob);
+      const totalChunks = Math.max(1, Math.ceil(buffer.byteLength / chunkSize));
+      const mediaUrl =
+        prepared.blob.size > 180_000
+          ? URL.createObjectURL(prepared.blob)
+          : await blobToDataUrl(prepared.blob);
 
       const label =
         kind === 'image' ? 'Фото' : kind === 'audio' ? 'Голосовое сообщение' : prepared.name;
@@ -1717,81 +1837,127 @@ export function useP2PMessenger() {
           mediaName: prepared.name,
           mediaMime: prepared.mime,
           mediaSize: buffer.byteLength,
-          mediaDataUrl: dataUrl,
+          mediaDataUrl: mediaUrl,
           callDurationSec: durationSec,
           transferProgress: 0,
         },
         false
       );
 
-      dc.send(
-        JSON.stringify({
-          type: 'file-start',
-          id,
-          kind,
-          name: prepared.name,
-          mime: prepared.mime,
-          size: buffer.byteLength,
-          totalChunks,
-          ts,
-          durationSec,
-        } satisfies DataPacket)
-      );
+      const waitForBufferDrain = () =>
+        new Promise<void>((resolve, reject) => {
+          if (dc.readyState !== 'open') {
+            reject(new Error('Соединение прервалось во время передачи файла.'));
+            return;
+          }
+          if (dc.bufferedAmount <= 128 * 1024) {
+            resolve();
+            return;
+          }
+          let done = false;
+          const startedAt = Date.now();
+          const cleanup = () => {
+            done = true;
+            dc.removeEventListener('bufferedamountlow', onLow);
+            window.clearInterval(poll);
+          };
+          const finish = (err?: Error) => {
+            if (done) return;
+            cleanup();
+            if (err) reject(err);
+            else resolve();
+          };
+          const onLow = () => {
+            if (dc.bufferedAmount <= 64 * 1024) finish();
+          };
+          dc.bufferedAmountLowThreshold = 64 * 1024;
+          dc.addEventListener('bufferedamountlow', onLow);
+          const poll = window.setInterval(() => {
+            if (dc.readyState !== 'open') {
+              finish(new Error('Соединение прервалось во время передачи файла.'));
+            } else if (dc.bufferedAmount <= 64 * 1024) {
+              finish();
+            } else if (Date.now() - startedAt > 20000) {
+              finish(new Error('Канал перегружен или собеседник перестал принимать данные.'));
+            }
+          }, 30);
+        });
 
-      for (let i = 0; i < totalChunks; i++) {
-        if (dc.readyState !== 'open') {
-          throw new Error('Соединение прервалось во время передачи файла.');
-        }
-
-        // Wait if SCTP send buffer exceeds 512 KB to avoid dropping packets on mobile networks
-        if (dc.bufferedAmount > 512 * 1024) {
-          await new Promise<void>((resolve) => {
-            const check = () => {
-              if (dc.readyState !== 'open' || dc.bufferedAmount <= 128 * 1024) {
-                resolve();
-              } else {
-                window.setTimeout(check, 25);
-              }
-            };
-            check();
-          });
-        }
-
-        const slice = buffer.slice(i * CHUNK_SIZE_BYTES, (i + 1) * CHUNK_SIZE_BYTES);
+      try {
         dc.send(
           JSON.stringify({
-            type: 'file-chunk',
+            type: 'file-start',
             id,
-            index: i,
-            data: arrayBufferToBase64(slice),
+            kind,
+            name: prepared.name,
+            mime: prepared.mime,
+            size: buffer.byteLength,
+            totalChunks,
+            ts,
+            durationSec,
           } satisfies DataPacket)
         );
 
-        const pct = Math.min(99, Math.round(((i + 1) / totalChunks) * 100));
-        if (i === 0 || pct % 15 === 0 || i === totalChunks - 1) {
-          setMessagesByContact((prev) => {
-            const list = prev[contactId] || [];
-            return {
-              ...prev,
-              [contactId]: list.map((m) => (m.id === id ? { ...m, transferProgress: pct } : m)),
-            };
-          });
+        for (let i = 0; i < totalChunks; i++) {
+          if (dc.readyState !== 'open') {
+            throw new Error('Соединение прервалось во время передачи файла.');
+          }
+          await waitForBufferDrain();
+
+          const slice = buffer.slice(i * chunkSize, (i + 1) * chunkSize);
+          dc.send(
+            JSON.stringify({
+              type: 'file-chunk',
+              id,
+              index: i,
+              data: arrayBufferToBase64(slice),
+            } satisfies DataPacket)
+          );
+
+          const pct = Math.min(99, Math.round(((i + 1) / totalChunks) * 100));
+          if (i === 0 || pct % 15 === 0 || i === totalChunks - 1) {
+            setMessagesByContact((prev) => {
+              const list = prev[contactId] || [];
+              return {
+                ...prev,
+                [contactId]: list.map((m) => (m.id === id ? { ...m, transferProgress: pct } : m)),
+              };
+            });
+          }
+
+          // Yield periodically so UI updates and incoming pings/acks aren't starved on mobile
+          if (i % 4 === 3) {
+            await new Promise<void>((r) => window.setTimeout(r, 0));
+          }
         }
-      }
 
-      if (dc.readyState === 'open') {
+        if (dc.readyState !== 'open') {
+          throw new Error('Соединение закрылось до завершения отправки файла.');
+        }
         dc.send(JSON.stringify({ type: 'file-end', id } satisfies DataPacket));
-      }
 
-      setMessagesByContact((prev) => {
-        const list = prev[contactId] || [];
-        return {
-          ...prev,
-          [contactId]: list.map((m) =>
-            m.id === id ? { ...m, status: 'sent', transferProgress: 100 } : m
-          ),
-        };
-      });
+        setMessagesByContact((prev) => {
+          const list = prev[contactId] || [];
+          return {
+            ...prev,
+            [contactId]: list.map((m) =>
+              m.id === id ? { ...m, status: 'sent', transferProgress: 100 } : m
+            ),
+          };
+        });
+      } catch (err) {
+        // Remove stuck sending bubble on hard failure so user gets clear feedback and can retry
+        setMessagesByContact((prev) => {
+          const list = prev[contactId] || [];
+          return {
+            ...prev,
+            [contactId]: list.filter((m) => m.id !== id),
+          };
+        });
+        throw err instanceof Error
+          ? err
+          : new Error('Ошибка отправки файла по прямому P2P-каналу.');
+      }
     },
     [appendMessage]
   );

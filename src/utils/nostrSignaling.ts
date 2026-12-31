@@ -3,9 +3,10 @@ import { SimplePool, type SubCloser } from 'nostr-tools/pool';
 import type { Event as NostrEvent } from 'nostr-tools/core';
 
 export const DEFAULT_NOSTR_RELAYS = [
-  'wss://relay.damus.io',
-  'wss://nos.lol',
   'wss://relay.primal.net',
+  'wss://relay.damus.io',
+  'wss://offchain.pub',
+  'wss://nostr.bitcoiner.social',
 ];
 
 // NIP-01 ephemeral event kind: delivered to online peers without storing permanently on relays
@@ -117,6 +118,7 @@ export class NostrSignalingClient {
   private seenEvents = new Set<string>();
   private tagToRoom = new Map<string, { secret: string; aesKey: CryptoKey }>();
   private relays: string[] = DEFAULT_NOSTR_RELAYS;
+  private subVersion = 0;
 
   constructor() {
     this.pool = new SimplePool({ enableReconnect: true, enablePing: true });
@@ -128,6 +130,7 @@ export class NostrSignalingClient {
     secrets: string[],
     onSignal: (relaySecret: string, signal: RelaySignal) => void
   ): Promise<void> {
+    const version = ++this.subVersion;
     this.unsubscribe();
     this.relays = relays.length > 0 ? relays : DEFAULT_NOSTR_RELAYS;
     this.tagToRoom.clear();
@@ -138,11 +141,13 @@ export class NostrSignalingClient {
     const tags: string[] = [];
     for (const secret of uniqueSecrets) {
       const derived = await deriveRoom(secret);
+      if (version !== this.subVersion) return;
       this.tagToRoom.set(derived.roomTag, { secret, aesKey: derived.aesKey });
       tags.push(derived.roomTag);
     }
 
-    const since = Math.floor(Date.now() / 1000) - 20;
+    // Wide window tolerates mobile clock skew; kind 20001 is ephemeral so relays don't return stale history
+    const since = Math.floor(Date.now() / 1000) - 600;
 
     this.sub = this.pool.subscribeMany(
       this.relays,
@@ -153,6 +158,7 @@ export class NostrSignalingClient {
       },
       {
         onevent: async (event: NostrEvent) => {
+          if (version !== this.subVersion) return;
           if (this.seenEvents.has(event.id)) return;
           this.seenEvents.add(event.id);
           if (this.seenEvents.size > 400) {
@@ -166,7 +172,7 @@ export class NostrSignalingClient {
           if (!room) return;
 
           const signal = await decryptSignal(room.aesKey, event.content);
-          if (!signal) return;
+          if (!signal || version !== this.subVersion) return;
           onSignal(room.secret, signal);
         },
       }

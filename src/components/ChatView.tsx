@@ -127,14 +127,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
+    const input = e.target;
+    const file = input.files?.[0];
     if (!file) return;
     setCallError('');
     try {
       await onSendFile(file);
     } catch (err) {
       setCallError(err instanceof Error ? err.message : 'Не удалось отправить файл.');
+    } finally {
+      input.value = '';
     }
   };
 

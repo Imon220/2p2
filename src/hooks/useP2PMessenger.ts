@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ActiveCall,
   ChatMessage,
+  ConnectionPhase,
   ConnectionStatus,
   Contact,
   HandshakePayload,
@@ -111,6 +112,8 @@ function getIceConfig(mode: NetworkMode, turnConfig: TurnConfig): RTCConfigurati
   const iceServers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.services.mozilla.com:3478' },
   ];
   if (turnConfig.enabled && turnConfig.urls.trim()) {
     const parsedUrls = turnConfig.urls
@@ -217,7 +220,10 @@ export function useP2PMessenger() {
     return stored;
   });
   const [connectedRelayCount, setConnectedRelayCount] = useState<number>(0);
+  const [relayEpoch, setRelayEpoch] = useState<number>(0);
   const [connectionStatuses, setConnectionStatuses] = useState<Record<string, ConnectionStatus>>({});
+  const [contactPhases, setContactPhases] = useState<Record<string, ConnectionPhase>>({});
+  const [lastPeerSeenAt, setLastPeerSeenAt] = useState<Record<string, number>>({});
   const [handshakeStage, setHandshakeStage] = useState<HandshakeStage>('idle');
   const [offerToken, setOfferToken] = useState<string>('');
   const [answerToken, setAnswerToken] = useState<string>('');
@@ -249,6 +255,7 @@ export function useP2PMessenger() {
   const pendingInviteSecretRef = useRef<string>('');
   const negotiatingPeersRef = useRef<Map<string, number>>(new Map());
   const lastHereReplyRef = useRef<Map<string, number>>(new Map());
+  const lastPeerSeenRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     messagesRef.current = messagesByContact;
@@ -457,9 +464,15 @@ export function useP2PMessenger() {
         const sess = sessionsRef.current.get(contactId);
         if (sess?.dc?.readyState === 'open') return;
         negotiatingPeersRef.current.delete(contactId);
+        const seenAt = lastPeerSeenRef.current.get(contactId) || 0;
+        const peerWasOnline = seenAt > 0 && Date.now() - seenAt < 30000;
         setConnectionStatuses((prev) =>
           prev[contactId] === 'connecting' ? { ...prev, [contactId]: 'disconnected' } : prev
         );
+        setContactPhases((prev) => {
+          if (prev[contactId] === 'connected') return prev;
+          return { ...prev, [contactId]: peerWasOnline ? 'ice-failed' : 'searching' };
+        });
       }, timeoutMs);
       connectTimersRef.current.set(contactId, timer);
     },
@@ -611,6 +624,9 @@ export function useP2PMessenger() {
           clearConnectTimer(session.contactId);
           sessionsRef.current.set(session.contactId, session);
           setConnectionStatuses((prev) => ({ ...prev, [session.contactId!]: 'connected' }));
+          setContactPhases((prev) => ({ ...prev, [session.contactId!]: 'connected' }));
+          setLastPeerSeenAt((prev) => ({ ...prev, [session.contactId!]: Date.now() }));
+          lastPeerSeenRef.current.set(session.contactId, Date.now());
           setLastConnectedContactId(session.contactId);
           flushPendingMessages(session.contactId, dc);
         }
@@ -625,6 +641,7 @@ export function useP2PMessenger() {
           clearDisconnectTimer(session.contactId);
           clearConnectTimer(session.contactId);
           setConnectionStatuses((prev) => ({ ...prev, [session.contactId!]: 'disconnected' }));
+          setContactPhases((prev) => ({ ...prev, [session.contactId!]: 'idle' }));
           if (activeCallRef.current?.contactId === session.contactId) {
             finishCallLocally('ended');
           }
@@ -659,6 +676,9 @@ export function useP2PMessenger() {
             }
             upsertContact(packet.fp, packet.name, packet.words);
             setConnectionStatuses((prev) => ({ ...prev, [packet.fp]: 'connected' }));
+            setContactPhases((prev) => ({ ...prev, [packet.fp]: 'connected' }));
+            setLastPeerSeenAt((prev) => ({ ...prev, [packet.fp]: Date.now() }));
+            lastPeerSeenRef.current.set(packet.fp, Date.now());
             setLastConnectedContactId(packet.fp);
             setHandshakeStage('idle');
             flushPendingMessages(packet.fp, dc);
@@ -916,8 +936,10 @@ export function useP2PMessenger() {
           clearDisconnectTimer(cid);
           clearConnectTimer(cid);
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'connected' }));
+          setContactPhases((prev) => ({ ...prev, [cid]: 'connected' }));
         } else if (pc.connectionState === 'connecting') {
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'connecting' }));
+          setContactPhases((prev) => ({ ...prev, [cid]: 'handshaking' }));
         } else if (pc.connectionState === 'disconnected') {
           // Allow a brief grace period for mobile Wi-Fi/LTE handoff before ending call
           if (!disconnectTimersRef.current.has(cid)) {
@@ -926,6 +948,7 @@ export function useP2PMessenger() {
               if (sessionsRef.current.get(cid) !== session) return;
               if (pc.connectionState !== 'connected') {
                 setConnectionStatuses((prev) => ({ ...prev, [cid]: 'disconnected' }));
+                setContactPhases((prev) => ({ ...prev, [cid]: 'idle' }));
                 if (activeCallRef.current?.contactId === cid) {
                   finishCallLocally('ended');
                 }
@@ -937,7 +960,13 @@ export function useP2PMessenger() {
           clearDisconnectTimer(cid);
           clearConnectTimer(cid);
           negotiatingPeersRef.current.delete(cid);
+          const seenAt = lastPeerSeenRef.current.get(cid) || 0;
+          const peerWasOnline = seenAt > 0 && Date.now() - seenAt < 30000;
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'disconnected' }));
+          setContactPhases((prev) => ({
+            ...prev,
+            [cid]: pc.connectionState === 'failed' && peerWasOnline ? 'ice-failed' : 'idle',
+          }));
           if (activeCallRef.current?.contactId === cid) {
             finishCallLocally('ended');
           }
@@ -1160,6 +1189,15 @@ export function useP2PMessenger() {
     [scheduleConnectTimeout, upsertContact]
   );
 
+  const reconnectRelays = useCallback(() => {
+    nostrRef.current?.destroy();
+    nostrRef.current = null;
+    setConnectedRelayCount(0);
+    negotiatingPeersRef.current.clear();
+    lastHereReplyRef.current.clear();
+    setRelayEpoch((n) => n + 1);
+  }, []);
+
   const pingContactNow = useCallback(
     (contactId: string) => {
       const me = identityRef.current;
@@ -1169,10 +1207,10 @@ export function useP2PMessenger() {
       const existing = sessionsRef.current.get(contactId);
       if (existing?.dc?.readyState === 'open') {
         setConnectionStatuses((prev) => ({ ...prev, [contactId]: 'connected' }));
+        setContactPhases((prev) => ({ ...prev, [contactId]: 'connected' }));
         return;
       }
 
-      // Close stale failed/stuck connection so a fresh negotiation can succeed immediately
       if (existing && (existing.pc.connectionState === 'failed' || existing.pc.connectionState === 'closed' || existing.pc.connectionState === 'disconnected')) {
         if (existing.pingTimer !== undefined) window.clearInterval(existing.pingTimer);
         existing.pc.close();
@@ -1181,10 +1219,20 @@ export function useP2PMessenger() {
 
       negotiatingPeersRef.current.delete(contactId);
       lastHereReplyRef.current.delete(contactId);
+
+      // If no relays are connected at all, force a fresh relay pool rebuild
+      const relayCount = nostrRef.current?.getConnectedRelayCount() ?? 0;
+      if (!nostrRef.current || relayCount === 0) {
+        setContactPhases((prev) => ({ ...prev, [contactId]: 'relay-connecting' }));
+        reconnectRelays();
+        return;
+      }
+
       setConnectionStatuses((prev) => ({ ...prev, [contactId]: 'connecting' }));
+      setContactPhases((prev) => ({ ...prev, [contactId]: 'searching' }));
       scheduleConnectTimeout(contactId, 12000);
 
-      nostrRef.current?.publish(contact.relaySecret, {
+      nostrRef.current.publish(contact.relaySecret, {
         t: 'here',
         from: me.fingerprint,
         name: me.displayName,
@@ -1192,7 +1240,7 @@ export function useP2PMessenger() {
         ts: Date.now(),
       });
     },
-    [scheduleConnectTimeout]
+    [reconnectRelays, scheduleConnectTimeout]
   );
 
   const resetHandshake = useCallback(() => {
@@ -1284,6 +1332,15 @@ export function useP2PMessenger() {
       const peerFp = signal.from;
       const existingSession = sessionsRef.current.get(peerFp);
       const isAlreadyOpen = existingSession?.dc?.readyState === 'open';
+
+      const nowSeen = Date.now();
+      lastPeerSeenRef.current.set(peerFp, nowSeen);
+      setLastPeerSeenAt((prev) => ({ ...prev, [peerFp]: nowSeen }));
+      if (!isAlreadyOpen) {
+        setContactPhases((prev) =>
+          prev[peerFp] === 'connected' ? prev : { ...prev, [peerFp]: 'handshaking' }
+        );
+      }
 
       if (signal.t === 'here') {
         const matchedInvite = pendingInviteSecretRef.current === relaySecret;
@@ -1504,6 +1561,7 @@ export function useP2PMessenger() {
     networkMode,
     relayConfig.enabled,
     relayConfig.relays,
+    relayEpoch,
     roomSecretsKey,
     scheduleConnectTimeout,
     upsertContact,
@@ -1993,6 +2051,8 @@ export function useP2PMessenger() {
     contacts,
     messagesByContact,
     connectionStatuses,
+    contactPhases,
+    lastPeerSeenAt,
     networkMode,
     setNetworkMode,
     turnConfig,
@@ -2000,6 +2060,7 @@ export function useP2PMessenger() {
     relayConfig,
     setRelayConfig,
     connectedRelayCount,
+    totalRelayCount: parseRelayList(relayConfig.relays).length,
     handshakeStage,
     offerToken,
     answerToken,
@@ -2018,6 +2079,7 @@ export function useP2PMessenger() {
     createInviteQR,
     acceptInviteQR,
     pingContactNow,
+    reconnectRelays,
     resetHandshake,
     sendMessage,
     sendFileMessage,

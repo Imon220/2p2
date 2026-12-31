@@ -1,10 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
-  KeyRound,
   MessageSquare,
   Plus,
   QrCode,
+  Search,
+  Settings,
+  UserPlus,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { CallOverlay } from './components/CallOverlay';
 import { ChatView } from './components/ChatView';
@@ -14,7 +17,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { useP2PMessenger } from './hooks/useP2PMessenger';
 
-type MainTab = 'chats' | 'connect' | 'identity';
+type MainTab = 'chats' | 'connect' | 'settings';
 
 export default function App() {
   const {
@@ -22,6 +25,8 @@ export default function App() {
     contacts,
     messagesByContact,
     connectionStatuses,
+    contactPhases,
+    lastPeerSeenAt,
     networkMode,
     setNetworkMode,
     turnConfig,
@@ -29,6 +34,7 @@ export default function App() {
     relayConfig,
     setRelayConfig,
     connectedRelayCount,
+    totalRelayCount,
     handshakeStage,
     offerToken,
     answerToken,
@@ -47,6 +53,7 @@ export default function App() {
     createInviteQR,
     acceptInviteQR,
     pingContactNow,
+    reconnectRelays,
     resetHandshake,
     sendMessage,
     sendFileMessage,
@@ -65,6 +72,7 @@ export default function App() {
   const isOnline = useOnlineStatus();
   const [activeTab, setActiveTab] = useState<MainTab>('chats');
   const [selectedContactId, setSelectedContactId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('klyuch_theme_v1');
@@ -96,6 +104,17 @@ export default function App() {
     ? contacts.find((c) => c.id === activeCall.contactId)
     : undefined;
 
+  const filteredContacts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return contacts;
+    return contacts.filter(
+      (c) =>
+        c.displayName.toLowerCase().includes(q) ||
+        c.fingerprint.toLowerCase().includes(q) ||
+        (c.lastMessage || '').toLowerCase().includes(q)
+    );
+  }, [contacts, searchQuery]);
+
   const handleSelectContact = (contactId: string) => {
     setSelectedContactId(contactId);
     setActiveTab('chats');
@@ -107,15 +126,33 @@ export default function App() {
 
   return (
     <div className="flex h-[100dvh] w-full flex-col bg-slate-50 text-slate-900 dark:bg-[#0B1016] dark:text-slate-100 overflow-hidden">
-      {/* Desktop Top Header / Mobile Compact Top Bar (hidden when inside an active mobile chat) */}
+      {/* Desktop Top Header / Mobile Compact Header */}
       <header
         className={`shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900 ${
           isMobileChatOpen ? 'hidden lg:flex' : 'flex'
         }`}
       >
-        <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-          Ключ
-        </span>
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+            Ключ
+          </span>
+          {networkMode === 'internet' && relayConfig.enabled && contacts.some((c) => c.relaySecret) && (
+            <span
+              className={`hidden sm:inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${
+                connectedRelayCount > 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  connectedRelayCount > 0 ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'
+                }`}
+              />
+              {connectedRelayCount > 0 ? `Сеть ${connectedRelayCount}/${totalRelayCount}` : 'Поиск сети...'}
+            </span>
+          )}
+        </div>
 
         <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300">
           <button
@@ -138,18 +175,18 @@ export default function App() {
                 : 'hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            Подключить по QR
+            Добавить контакт
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('identity')}
+            onClick={() => setActiveTab('settings')}
             className={`whitespace-nowrap shrink-0 transition-colors ${
-              activeTab === 'identity'
+              activeTab === 'settings'
                 ? 'text-teal-700 dark:text-teal-400 font-semibold'
                 : 'hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            Мой ключ
+            Настройки
           </button>
         </nav>
 
@@ -161,80 +198,117 @@ export default function App() {
               setSelectedContactId(null);
               setActiveTab('connect');
             }}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 dark:bg-teal-700 dark:hover:bg-teal-600 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-teal-600 whitespace-nowrap shrink-0"
           >
             <Plus className="h-4 w-4" />
-            <span>Новый QR</span>
+            <span>Новый чат</span>
           </button>
         </div>
       </header>
 
-      {/* Main Content Area: 2-column split on Desktop (lg:), single pane on Mobile */}
+      {/* Main Content Area */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Sidebar (Contact List) */}
+        {/* Left Sidebar (Messenger Chat List) */}
         <aside
           className={`flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 lg:flex lg:w-[360px] lg:shrink-0 ${
             activeTab === 'chats' && !selectedContact ? 'flex w-full' : 'hidden'
           }`}
         >
-          <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3 dark:border-slate-800">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Контакты
-            </h2>
-            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              {contacts.length}
-            </span>
-          </div>
+          {/* Search Bar */}
+          {contacts.length > 0 && (
+            <div className="border-b border-slate-100 p-3 dark:border-slate-800/80">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Поиск чатов..."
+                  className="min-h-[40px] w-full rounded-full bg-slate-100 pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-teal-600/30 dark:bg-slate-800 dark:text-slate-100"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Очистить поиск"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-1 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="flex-1 overflow-y-auto pb-20 lg:pb-4">
             {contacts.length === 0 ? (
-              <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
-                <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                  <QrCode className="h-7 w-7" />
+              <div className="flex h-full flex-col items-center justify-center px-6 py-16 text-center">
+                <div className="flex h-16 w-16 items-center justify-center rounded-full bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-400">
+                  <UserPlus className="h-7 w-7" />
                 </div>
-                <p className="mt-4 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Пока нет подключённых контактов
+                <p className="mt-4 text-base font-semibold text-slate-900 dark:text-slate-100">
+                  У вас пока нет чатов
                 </p>
                 <p className="mt-1.5 max-w-xs text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Откройте «Подключить по QR», чтобы связать два устройства напрямую без сервера.
+                  Отсканируйте QR-код на телефоне собеседника один раз — дальше чат и звонки работают напрямую.
                 </p>
                 <button
                   type="button"
                   onClick={() => setActiveTab('connect')}
-                  className="mt-5 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-teal-700 px-5 py-2.5 text-xs font-semibold text-white transition hover:bg-teal-600"
+                  className="mt-5 inline-flex min-h-[46px] items-center gap-2 rounded-full bg-teal-700 px-6 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-600"
                 >
                   <QrCode className="h-4 w-4" />
-                  <span>Создать или сканировать QR</span>
+                  <span>Добавить контакт</span>
                 </button>
               </div>
+            ) : filteredContacts.length === 0 ? (
+              <div className="px-6 py-12 text-center text-xs text-slate-500 dark:text-slate-400">
+                Ничего не найдено по запросу «{searchQuery}»
+              </div>
             ) : (
-              <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {contacts.map((c) => {
+              <div className="divide-y divide-slate-100/90 dark:divide-slate-800/70">
+                {filteredContacts.map((c) => {
                   const status = connectionStatuses[c.id] || 'disconnected';
+                  const phase = contactPhases[c.id] || 'idle';
                   const isSelected = selectedContactId === c.id && activeTab === 'chats';
+                  const lastMsgList = messagesByContact[c.id] || [];
+                  const lastMsgObj = lastMsgList[lastMsgList.length - 1];
+
+                  const previewText = lastMsgObj
+                    ? `${lastMsgObj.sender === 'me' ? 'Вы: ' : ''}${lastMsgObj.text}`
+                    : status === 'connected'
+                      ? 'В сети · можно писать и звонить'
+                      : phase === 'handshaking'
+                        ? 'Подключение...'
+                        : phase === 'ice-failed'
+                          ? 'Нет прямого P2P (проверьте Wi-Fi / TURN)'
+                          : c.relaySecret
+                            ? 'Поиск собеседника...'
+                            : 'Обновите QR для авто-связи';
+
                   return (
                     <button
                       key={c.id}
                       type="button"
                       onClick={() => handleSelectContact(c.id)}
-                      className={`flex min-h-[64px] w-full items-center gap-3 px-4 py-3 text-left transition ${
+                      className={`flex min-h-[70px] w-full items-center gap-3 px-4 py-3 text-left transition ${
                         isSelected
-                          ? 'bg-teal-50/70 dark:bg-teal-950/30'
+                          ? 'bg-teal-50/80 dark:bg-teal-950/35'
                           : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
                       }`}
                     >
-                      <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-slate-900 text-xs font-bold text-white dark:bg-teal-700">
-                        {c.displayName.slice(0, 2).toUpperCase()}
+                      <div className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-teal-600 to-teal-800 text-sm font-bold text-white shadow-sm">
+                        {Array.from(c.displayName).slice(0, 2).join('').toUpperCase()}
                         {status === 'connected' && (
                           <span
-                            className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white bg-emerald-500 dark:border-slate-900"
+                            className="absolute bottom-0 right-0 h-3.5 w-3.5 rounded-full border-2 border-white bg-emerald-500 dark:border-slate-900"
                             aria-label="В сети"
                           />
                         )}
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          <span className="truncate text-[15px] font-semibold text-slate-900 dark:text-slate-100">
                             {c.displayName}
                           </span>
                           {c.lastTimestamp && (
@@ -247,15 +321,20 @@ export default function App() {
                           )}
                         </div>
                         <div className="mt-0.5 flex items-center justify-between gap-2">
-                          <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                            {c.lastMessage ||
-                              (status === 'connected'
-                                ? 'Прямой P2P-канал открыт'
-                                : c.fingerprint)}
+                          <p
+                            className={`truncate text-xs ${
+                              phase === 'ice-failed' && !lastMsgObj
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : status === 'connected' && !lastMsgObj
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {previewText}
                           </p>
                           {c.unreadCount > 0 && (
-                            <span className="shrink-0 text-xs font-bold text-teal-700 dark:text-teal-400 tabular-nums">
-                              +{c.unreadCount}
+                            <span className="flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full bg-teal-700 px-1.5 text-[11px] font-bold text-white tabular-nums">
+                              {c.unreadCount}
                             </span>
                           )}
                         </div>
@@ -280,6 +359,7 @@ export default function App() {
               onChangeNetworkMode={setNetworkMode}
               relayEnabled={relayConfig.enabled}
               connectedRelayCount={connectedRelayCount}
+              totalRelayCount={totalRelayCount}
               handshakeStage={handshakeStage}
               offerToken={offerToken}
               answerToken={answerToken}
@@ -294,17 +374,19 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'identity' && identity && (
+          {activeTab === 'settings' && identity && (
             <IdentityView
               identity={identity}
               turnConfig={turnConfig}
               relayConfig={relayConfig}
               connectedRelayCount={connectedRelayCount}
+              totalRelayCount={totalRelayCount}
               isDark={isDark}
               onToggleTheme={() => setIsDark((prev) => !prev)}
               onUpdateName={updateDisplayName}
               onUpdateTurnConfig={setTurnConfig}
               onUpdateRelayConfig={setRelayConfig}
+              onReconnectRelays={reconnectRelays}
               onRegenerateKey={regenerateKeyPair}
             />
           )}
@@ -314,8 +396,11 @@ export default function App() {
               contact={selectedContact}
               messages={messagesByContact[selectedContact.id] || []}
               status={connectionStatuses[selectedContact.id] || 'disconnected'}
+              phase={contactPhases[selectedContact.id] || 'idle'}
+              lastSeenAt={lastPeerSeenAt[selectedContact.id]}
               relayEnabled={relayConfig.enabled && networkMode === 'internet'}
               connectedRelayCount={connectedRelayCount}
+              totalRelayCount={totalRelayCount}
               externalCallError={callError}
               onDismissCallError={() => setCallError('')}
               onBack={() => setSelectedContactId(null)}
@@ -326,6 +411,7 @@ export default function App() {
               onStartCall={(mode) => startCall(selectedContact.id, mode)}
               onReconnect={() => pingContactNow(selectedContact.id)}
               onOpenConnect={() => setActiveTab('connect')}
+              onOpenSettings={() => setActiveTab('settings')}
               onDeleteContact={() => {
                 deleteContact(selectedContact.id);
                 setSelectedContactId(null);
@@ -334,30 +420,30 @@ export default function App() {
           )}
 
           {activeTab === 'chats' && !selectedContact && (
-            <div className="hidden lg:flex flex-1 flex-col items-center justify-center p-8 text-center">
-              <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white border border-slate-200 text-teal-700 dark:border-slate-800 dark:bg-slate-900 dark:text-teal-400">
+            <div className="hidden lg:flex flex-1 flex-col items-center justify-center p-8 text-center chat-wallpaper">
+              <div className="flex h-16 w-16 items-center justify-center rounded-full bg-white shadow-sm text-teal-700 dark:bg-slate-900 dark:text-teal-400">
                 <MessageSquare className="h-8 w-8" />
               </div>
               <h2 className="mt-4 text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Выберите чат или подключите новое устройство
+                Выберите чат слева
               </h2>
-              <p className="mt-1.5 max-w-md text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
-                Чтобы начать прямое P2P-общение и звонки без сервера, откройте вкладку «Подключить по QR» на двух устройствах или в двух окнах браузера.
+              <p className="mt-1.5 max-w-sm text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                Или добавьте новый контакт по QR-коду, чтобы общаться, отправлять фото/файлы и звонить напрямую.
               </p>
               <button
                 type="button"
                 onClick={() => setActiveTab('connect')}
-                className="mt-6 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-600"
+                className="mt-6 inline-flex min-h-[44px] items-center gap-2 rounded-full bg-teal-700 px-6 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-600"
               >
                 <QrCode className="h-4 w-4" />
-                <span>Подключить по QR</span>
+                <span>Добавить контакт</span>
               </button>
             </div>
           )}
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation Bar (only on top-level tabs, hidden inside active chat) */}
+      {/* Mobile Bottom Navigation Bar */}
       {!isMobileChatOpen && (
         <nav className="fixed bottom-0 left-0 right-0 z-30 grid grid-cols-3 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-safe dark:border-slate-800 dark:bg-slate-900/95 lg:hidden">
           <button
@@ -366,14 +452,21 @@ export default function App() {
               setSelectedContactId(null);
               setActiveTab('chats');
             }}
-            className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition ${
+            className={`relative flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition ${
               activeTab === 'chats'
                 ? 'text-teal-700 dark:text-teal-400 font-semibold'
                 : 'text-slate-500 dark:text-slate-400'
             }`}
           >
-            <MessageSquare className="h-5 w-5" />
-            <span>Чаты{totalUnread > 0 ? ` (${totalUnread})` : ''}</span>
+            <div className="relative">
+              <MessageSquare className="h-5 w-5" />
+              {totalUnread > 0 && (
+                <span className="absolute -right-2 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-teal-700 px-1 text-[10px] font-bold text-white tabular-nums">
+                  {totalUnread}
+                </span>
+              )}
+            </div>
+            <span>Чаты</span>
           </button>
 
           <button
@@ -389,32 +482,32 @@ export default function App() {
             }`}
           >
             <QrCode className="h-5 w-5" />
-            <span>Подключить</span>
+            <span>Новый чат</span>
           </button>
 
           <button
             type="button"
             onClick={() => {
               setSelectedContactId(null);
-              setActiveTab('identity');
+              setActiveTab('settings');
             }}
             className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition ${
-              activeTab === 'identity'
+              activeTab === 'settings'
                 ? 'text-teal-700 dark:text-teal-400 font-semibold'
                 : 'text-slate-500 dark:text-slate-400'
             }`}
           >
-            <KeyRound className="h-5 w-5" />
-            <span>Мой ключ</span>
+            <Settings className="h-5 w-5" />
+            <span>Настройки</span>
           </button>
         </nav>
       )}
 
       {/* Offline Browser Banner */}
       {!isOnline && (
-        <div className="fixed bottom-20 left-4 z-40 flex items-center gap-2 rounded-xl bg-amber-600 px-3 py-2 text-xs font-medium text-white shadow-lg lg:bottom-4">
+        <div className="fixed bottom-20 left-4 z-40 flex items-center gap-2 rounded-full bg-amber-600 px-3.5 py-2 text-xs font-medium text-white shadow-lg lg:bottom-4">
           <WifiOff className="h-4 w-4" />
-          <span>Офлайн-режим · Локальная сеть Wi-Fi</span>
+          <span>Нет интернета · Доступен Wi-Fi режим</span>
         </div>
       )}
 

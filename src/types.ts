@@ -50,6 +50,14 @@ export interface Contact {
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
 
+export type ConnectionPhase =
+  | 'idle'
+  | 'relay-connecting'
+  | 'searching'
+  | 'handshaking'
+  | 'ice-failed'
+  | 'connected';
+
 export type NetworkMode = 'internet' | 'local-only';
 
 export type HandshakeStage =

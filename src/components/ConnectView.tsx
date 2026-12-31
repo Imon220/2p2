@@ -4,7 +4,6 @@ import {
   ClipboardPaste,
   Loader2,
   QrCode,
-  Radio,
   RefreshCw,
   ScanLine,
   ShieldCheck,
@@ -19,6 +18,7 @@ interface ConnectViewProps {
   onChangeNetworkMode: (mode: NetworkMode) => void;
   relayEnabled: boolean;
   connectedRelayCount: number;
+  totalRelayCount: number;
   handshakeStage: HandshakeStage;
   offerToken: string;
   answerToken: string;
@@ -37,6 +37,7 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
   onChangeNetworkMode,
   relayEnabled,
   connectedRelayCount,
+  totalRelayCount,
   handshakeStage,
   offerToken,
   answerToken,
@@ -113,113 +114,42 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
   };
 
   return (
-    <div className="mx-auto w-full max-w-2xl px-4 py-6 pb-24 lg:pb-8 space-y-5">
+    <div className="mx-auto w-full max-w-xl px-4 py-6 pb-24 lg:pb-8 space-y-5">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 text-balance">
-          Прямое P2P подключение
+        <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+          Добавить контакт
         </h1>
-        <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
           {effectivePairing === 'auto'
-            ? 'Обменяйтесь QR-кодом один раз: дальше телефоны сами находят друг друга через зашифрованные Nostr-реле.'
-            : 'Устройства соединяются напрямую без серверов. Одно создаёт QR-ключ, второе сканирует и показывает ответный QR.'}
+            ? 'Один телефон показывает QR, второй сканирует. После этого вы всегда находите друг друга автоматически.'
+            : 'Для общения в одном Wi-Fi без интернета: обменяйтесь двумя QR-кодами.'}
         </p>
       </div>
-
-      {/* Pairing method switch */}
-      {canUseAutoQR && (
-        <div className="grid grid-cols-2 gap-1 rounded-2xl bg-slate-200/70 p-1 dark:bg-slate-800/80">
-          <button
-            type="button"
-            onClick={() => handlePairingSwitch('auto')}
-            className={`min-h-[44px] rounded-xl px-2.5 py-2 text-xs sm:text-sm font-semibold transition whitespace-nowrap truncate ${
-              effectivePairing === 'auto'
-                ? 'bg-white text-teal-800 shadow-sm dark:bg-slate-900 dark:text-teal-300'
-                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-            }`}
-          >
-            Авто-QR (1 раз)
-          </button>
-          <button
-            type="button"
-            onClick={() => handlePairingSwitch('offline')}
-            className={`min-h-[44px] rounded-xl px-2.5 py-2 text-xs sm:text-sm font-semibold transition whitespace-nowrap truncate ${
-              effectivePairing === 'offline'
-                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
-                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-            }`}
-          >
-            Офлайн 2-QR
-          </button>
-        </div>
-      )}
 
       {/* Role segmented switch */}
       <div className="grid grid-cols-2 gap-1 rounded-2xl bg-slate-200/70 p-1 dark:bg-slate-800/80">
         <button
           type="button"
           onClick={() => handleRoleSwitch('create')}
-          className={`min-h-[44px] rounded-xl px-2.5 py-2 text-xs sm:text-sm font-semibold transition whitespace-nowrap truncate ${
+          className={`min-h-[44px] rounded-xl px-2.5 py-2 text-xs sm:text-sm font-semibold transition whitespace-nowrap ${
             role === 'create'
               ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
               : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
           }`}
         >
-          1. Показать мой QR
+          Показать мой QR
         </button>
         <button
           type="button"
           onClick={() => handleRoleSwitch('scan')}
-          className={`min-h-[44px] rounded-xl px-2.5 py-2 text-xs sm:text-sm font-semibold transition whitespace-nowrap truncate ${
+          className={`min-h-[44px] rounded-xl px-2.5 py-2 text-xs sm:text-sm font-semibold transition whitespace-nowrap ${
             role === 'scan'
               ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
               : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
           }`}
         >
-          2. Сканировать QR
+          Сканировать QR
         </button>
-      </div>
-
-      {/* Network mode selector */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-start gap-3">
-          <Wifi className="mt-0.5 h-5 w-5 shrink-0 text-teal-700 dark:text-teal-400" />
-          <div>
-            <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Режим сети
-            </p>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {networkMode === 'local-only'
-                ? 'Строго 0 серверов: работает в одном Wi-Fi или точке доступа'
-                : relayEnabled
-                  ? `STUN + Nostr-реле для авто-поиска${connectedRelayCount > 0 ? ` (${connectedRelayCount} подкл.)` : ''}`
-                  : 'Публичный STUN (Nostr-реле выключены в настройках ключа)'}
-            </p>
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
-          <button
-            type="button"
-            onClick={() => onChangeNetworkMode('internet')}
-            className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-medium transition whitespace-nowrap ${
-              networkMode === 'internet'
-                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Интернет
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeNetworkMode('local-only')}
-            className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-medium transition whitespace-nowrap ${
-              networkMode === 'local-only'
-                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Только Wi-Fi
-          </button>
-        </div>
       </div>
 
       {handshakeError && (
@@ -231,50 +161,49 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
         </div>
       )}
 
-      {/* AUTO 1-SCAN QR (Nostr Signaling) */}
+      {/* Main Action Card */}
       {effectivePairing === 'auto' ? (
         role === 'create' ? (
           <div className="space-y-4">
             {!inviteToken ? (
-              <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center dark:border-slate-800 dark:bg-slate-900">
-                <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-400">
-                  <Radio className="h-7 w-7" />
+              <div className="rounded-3xl border border-slate-200 bg-white p-6 text-center shadow-sm dark:border-slate-800 dark:bg-slate-900">
+                <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-400">
+                  <QrCode className="h-8 w-8" />
                 </div>
                 <h2 className="mt-4 text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Создайте постоянный QR-ключ (1 раз)
+                  Пригласить собеседника
                 </h2>
-                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-                  Второй телефон сканирует этот QR всего один раз — ответный QR не нужен. Контакт добавится и свяжется сам через Nostr-реле.
+                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto leading-relaxed">
+                  Создайте QR-код и покажите его другому телефону — или отправьте ссылку-ключ любым способом.
                 </p>
                 <button
                   type="button"
                   onClick={onCreateInvite}
-                  className="mt-5 inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-teal-700 px-6 py-3 text-sm font-semibold text-white transition hover:bg-teal-600 active:scale-[0.98]"
+                  className="mt-5 inline-flex min-h-[48px] items-center justify-center gap-2 rounded-full bg-teal-700 px-7 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-teal-600 active:scale-[0.98]"
                 >
                   <QrCode className="h-4 w-4" />
-                  <span>Создать авто-QR</span>
+                  <span>Показать QR-приглашение</span>
                 </button>
               </div>
             ) : (
-              <div className="space-y-4">
+              <div className="space-y-3">
                 <QRCodeCard
                   value={inviteToken}
                   label="Покажите этот QR собеседнику"
-                  hint="Компактный код K3R — легко сканируется камерой. После сканирования оба телефона подключатся автоматически."
+                  hint="Также можно скопировать код и отправить в другом приложении."
                 />
-                <div className="flex items-center justify-between gap-3 rounded-2xl border border-teal-200/80 bg-teal-50/70 px-4 py-3 text-xs text-teal-900 dark:border-teal-900/50 dark:bg-teal-950/30 dark:text-teal-200">
-                  <div className="flex items-center gap-2.5">
+                <div className="flex items-center justify-between gap-3 rounded-2xl border border-teal-200/80 bg-teal-50/80 px-4 py-3 text-xs text-teal-900 dark:border-teal-900/50 dark:bg-teal-950/35 dark:text-teal-200">
+                  <div className="flex items-center gap-2.5 min-w-0">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-                    <span>
-                      Ожидаем сканирования через Nostr
-                      {connectedRelayCount > 0 ? ` (${connectedRelayCount} реле)` : '...'}
+                    <span className="truncate">
+                      Ждём сканирования... ({connectedRelayCount}/{totalRelayCount} реле)
                     </span>
                   </div>
                   <button
                     type="button"
                     onClick={onReset}
                     aria-label="Сбросить"
-                    className="flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-lg hover:bg-teal-100 dark:hover:bg-teal-900/40"
+                    className="flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-full hover:bg-teal-100 dark:hover:bg-teal-900/40"
                   >
                     <RefreshCw className="h-4 w-4" />
                   </button>
@@ -283,24 +212,24 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
             )}
           </div>
         ) : (
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-5">
+          <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-5">
             <div className="text-center">
-              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-400">
-                <ScanLine className="h-7 w-7" />
+              <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-400">
+                <ScanLine className="h-8 w-8" />
               </div>
               <h2 className="mt-4 text-base font-semibold text-slate-900 dark:text-slate-100">
-                Отсканируйте QR собеседника
+                Отсканируйте код собеседника
               </h2>
-              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-                Поддерживаются и новые авто-коды (K3R), и офлайн-приглашения (K1Z).
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto leading-relaxed">
+                Наведите камеру на экран другого телефона — чат добавится и откроется сам.
               </p>
               <button
                 type="button"
                 onClick={() => setScannerMode('invite')}
-                className="mt-5 inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-teal-700 px-6 py-3 text-sm font-semibold text-white transition hover:bg-teal-600 active:scale-[0.98]"
+                className="mt-5 inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center gap-2 rounded-full bg-teal-700 px-7 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-teal-600 active:scale-[0.98]"
               >
                 <ScanLine className="h-4 w-4" />
-                <span>Открыть сканер QR</span>
+                <span>Открыть камеру</span>
               </button>
             </div>
 
@@ -310,7 +239,7 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
             >
               <div className="flex items-center justify-between">
                 <span className="text-xs text-slate-500 dark:text-slate-400">
-                  Или вставьте ключ K3R / K1Z
+                  Или вставьте полученный код
                 </span>
                 <button
                   type="button"
@@ -326,15 +255,15 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
                   type="text"
                   value={pasteValue}
                   onChange={(e) => setPasteValue(e.target.value)}
-                  placeholder="K3R:... или K1Z:..."
-                  className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-mono text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  placeholder="Вставьте код приглашения..."
+                  className="min-w-0 flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
                 <button
                   type="submit"
                   disabled={!pasteValue.trim()}
-                  className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-40 dark:bg-slate-700 dark:hover:bg-slate-600 whitespace-nowrap"
+                  className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-full bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-40 dark:bg-teal-700 dark:hover:bg-teal-600 whitespace-nowrap"
                 >
-                  <span>Далее</span>
+                  <span>Готово</span>
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
               </div>
@@ -342,34 +271,33 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
           </div>
         )
       ) : role === 'create' ? (
-        /* OFFLINE 2-STEP QR */
         <div className="space-y-4">
           {!offerToken ? (
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center dark:border-slate-800 dark:bg-slate-900">
-              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-400">
-                <QrCode className="h-7 w-7" />
+            <div className="rounded-3xl border border-slate-200 bg-white p-6 text-center shadow-sm dark:border-slate-800 dark:bg-slate-900">
+              <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-400">
+                <QrCode className="h-8 w-8" />
               </div>
               <h2 className="mt-4 text-base font-semibold text-slate-900 dark:text-slate-100">
-                Шаг 1. Создайте ключ приглашения
+                Шаг 1. Создайте QR-ключ
               </h2>
-              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-                Сгенерируйте одноразовый QR-код. Второй телефон должен отсканировать его во вкладке «Сканировать QR».
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto leading-relaxed">
+                Работает полностью без серверов внутри одной Wi-Fi сети или точки доступа.
               </p>
               <button
                 type="button"
                 disabled={handshakeStage === 'generating-offer'}
                 onClick={onCreateOffer}
-                className="mt-5 inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-teal-700 px-6 py-3 text-sm font-semibold text-white transition hover:bg-teal-600 active:scale-[0.98] disabled:opacity-60"
+                className="mt-5 inline-flex min-h-[48px] items-center justify-center gap-2 rounded-full bg-teal-700 px-7 py-3 text-sm font-semibold text-white transition hover:bg-teal-600 disabled:opacity-60"
               >
                 {handshakeStage === 'generating-offer' ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    <span>Сбор маршрутов...</span>
+                    <span>Создание...</span>
                   </>
                 ) : (
                   <>
                     <QrCode className="h-4 w-4" />
-                    <span>Создать QR-ключ</span>
+                    <span>Создать QR</span>
                   </>
                 )}
               </button>
@@ -378,25 +306,25 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
             <>
               <QRCodeCard
                 value={offerToken}
-                label="Шаг 1. Покажите этот QR-код собеседнику"
-                hint="Или скопируйте ключ и отправьте любым способом (в том числе в соседнюю вкладку для теста)."
+                label="Шаг 1. Покажите этот QR собеседнику"
+                hint="После сканирования на втором телефоне появится ответный QR."
               />
 
-              <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 space-y-4">
+              <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-4">
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Шаг 2. Примите ответ второго устройства
+                      Шаг 2. Отсканируйте ответный QR
                     </h3>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      После сканирования на втором телефоне появится ответный QR-код (K2Z). Отсканируйте его здесь.
+                      Когда второй телефон покажет свой код, наведите камеру здесь.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={onReset}
                     aria-label="Сбросить"
-                    className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800"
+                    className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
                     <RefreshCw className="h-4 w-4" />
                   </button>
@@ -406,17 +334,17 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
                   type="button"
                   disabled={handshakeStage === 'connecting'}
                   onClick={() => setScannerMode('answer')}
-                  className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-teal-700 px-4 py-3 text-sm font-semibold text-white transition hover:bg-teal-600 active:scale-[0.98] disabled:opacity-60"
+                  className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-full bg-teal-700 px-4 py-3 text-sm font-semibold text-white transition hover:bg-teal-600 disabled:opacity-60"
                 >
                   {handshakeStage === 'connecting' ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>Устанавливаем P2P-канал...</span>
+                      <span>Подключение...</span>
                     </>
                   ) : (
                     <>
                       <ScanLine className="h-4 w-4" />
-                      <span>Сканировать ответный QR</span>
+                      <span>Сканировать ответ</span>
                     </>
                   )}
                 </button>
@@ -424,7 +352,7 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
                 <form onSubmit={(e) => handlePasteSubmit(e, 'answer')} className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                   <div className="flex items-center justify-between">
                     <span className="text-xs text-slate-500 dark:text-slate-400">
-                      Или вставьте ответный ключ K2Z
+                      Или вставьте ответный код
                     </span>
                     <button
                       type="button"
@@ -441,14 +369,14 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
                       value={pasteValue}
                       onChange={(e) => setPasteValue(e.target.value)}
                       placeholder="K2Z:..."
-                      className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-mono text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      className="min-w-0 flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 py-2.5 font-mono text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
                     <button
                       type="submit"
                       disabled={!pasteValue.trim() || handshakeStage === 'connecting'}
-                      className="min-h-[44px] shrink-0 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-40 dark:bg-slate-700 dark:hover:bg-slate-600 whitespace-nowrap"
+                      className="min-h-[44px] shrink-0 rounded-full bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-40 dark:bg-teal-700"
                     >
-                      Подключить
+                      Войти
                     </button>
                   </div>
                 </form>
@@ -459,32 +387,32 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
       ) : (
         <div className="space-y-4">
           {!answerToken ? (
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-5">
+            <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-5">
               <div className="text-center">
-                <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-400">
-                  <ScanLine className="h-7 w-7" />
+                <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-400">
+                  <ScanLine className="h-8 w-8" />
                 </div>
                 <h2 className="mt-4 text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Отсканируйте QR-приглашение
+                  Сканируйте QR первого телефона
                 </h2>
-                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-                  Наведите камеру на экран первого устройства или вставьте ключ приглашения K1Z.
+                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto leading-relaxed">
+                  После сканирования появится ответный код для завершения связи.
                 </p>
                 <button
                   type="button"
                   disabled={handshakeStage === 'generating-answer'}
                   onClick={() => setScannerMode('offer')}
-                  className="mt-5 inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-teal-700 px-6 py-3 text-sm font-semibold text-white transition hover:bg-teal-600 active:scale-[0.98] disabled:opacity-60"
+                  className="mt-5 inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center gap-2 rounded-full bg-teal-700 px-7 py-3 text-sm font-semibold text-white transition hover:bg-teal-600 disabled:opacity-60"
                 >
                   {handshakeStage === 'generating-answer' ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>Формируем ответ...</span>
+                      <span>Формирование ответа...</span>
                     </>
                   ) : (
                     <>
                       <ScanLine className="h-4 w-4" />
-                      <span>Открыть сканер QR</span>
+                      <span>Открыть камеру</span>
                     </>
                   )}
                 </button>
@@ -493,7 +421,7 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
               <form onSubmit={(e) => handlePasteSubmit(e, 'offer')} className="space-y-2 pt-4 border-t border-slate-100 dark:border-slate-800">
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-slate-500 dark:text-slate-400">
-                    Или вставьте ключ приглашения K1Z
+                    Или вставьте код K1Z
                   </span>
                   <button
                     type="button"
@@ -510,12 +438,12 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
                     value={pasteValue}
                     onChange={(e) => setPasteValue(e.target.value)}
                     placeholder="K1Z:..."
-                    className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-mono text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    className="min-w-0 flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 py-2.5 font-mono text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                   <button
                     type="submit"
                     disabled={!pasteValue.trim() || handshakeStage === 'generating-answer'}
-                    className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-40 dark:bg-slate-700 dark:hover:bg-slate-600 whitespace-nowrap"
+                    className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-full bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-40 dark:bg-teal-700"
                   >
                     <span>Далее</span>
                     <ArrowRight className="h-3.5 w-3.5" />
@@ -527,44 +455,85 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
             <div className="space-y-4">
               <QRCodeCard
                 value={answerToken}
-                label="Ответный QR-код готов"
-                hint="Покажите этот QR первому устройству (или отправьте ключ K2Z). Чат откроется автоматически после сканирования."
+                label="Ответный QR готов"
+                hint="Покажите этот QR первому телефону — чат откроется автоматически."
               />
               <button
                 type="button"
                 onClick={onReset}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white py-2.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="min-h-[44px] w-full rounded-full border border-slate-200 bg-white py-2.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300"
               >
-                Начать подключение заново
+                Начать заново
               </button>
             </div>
           )}
         </div>
       )}
 
-      <div className="flex items-start gap-3 rounded-2xl border border-slate-200/80 bg-slate-100/70 p-4 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
+      {/* Compact Secondary Options */}
+      <div className="rounded-2xl border border-slate-200/80 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Wifi className="h-4 w-4 shrink-0 text-teal-700 dark:text-teal-400" />
+            <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              Режим подключения
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1 rounded-full bg-slate-100 p-0.5 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => onChangeNetworkMode('internet')}
+              className={`min-h-[32px] rounded-full px-3 text-xs font-medium transition ${
+                networkMode === 'internet'
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              Интернет
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeNetworkMode('local-only')}
+              className={`min-h-[32px] rounded-full px-3 text-xs font-medium transition ${
+                networkMode === 'local-only'
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              Wi-Fi
+            </button>
+          </div>
+        </div>
+
+        {canUseAutoQR && (
+          <div className="flex items-center justify-between border-t border-slate-100 pt-2.5 text-xs dark:border-slate-800">
+            <span className="text-slate-500 dark:text-slate-400">
+              {effectivePairing === 'auto'
+                ? 'Быстрое добавление (1 сканирование)'
+                : 'Офлайн-режим (2 сканирования без реле)'}
+            </span>
+            <button
+              type="button"
+              onClick={() => handlePairingSwitch(effectivePairing === 'auto' ? 'offline' : 'auto')}
+              className="font-semibold text-teal-700 hover:underline dark:text-teal-400 whitespace-nowrap"
+            >
+              {effectivePairing === 'auto' ? 'Офлайн 2-QR' : 'Быстрый QR'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="flex items-start gap-2.5 px-1 text-xs text-slate-500 dark:text-slate-400">
         <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-teal-700 dark:text-teal-400" />
         <p className="leading-relaxed">
-          Сигнальные пакеты в Nostr дополнительно шифруются ключом AES-256-GCM из вашего общего секрета. Сами сообщения, фото, файлы и звонки всегда идут напрямую по WebRTC DTLS-SRTP.
+          Переписка, файлы и звонки шифруются на устройствах и не сохраняются на сторонних серверах.
         </p>
       </div>
 
       {scannerMode && (
         <QRScannerModal
-          title={
-            scannerMode === 'invite'
-              ? 'Сканируйте QR контакта'
-              : scannerMode === 'offer'
-                ? 'Сканируйте QR приглашения'
-                : 'Сканируйте ответный QR'
-          }
-          subtitle={
-            scannerMode === 'invite'
-              ? 'Наведите камеру на QR-код K3R или K1Z на экране собеседника.'
-              : scannerMode === 'offer'
-                ? 'Наведите камеру на QR-код первого устройства (K1Z).'
-                : 'Наведите камеру на ответный QR-код второго устройства (K2Z).'
-          }
+          title="Сканируйте QR контакта"
+          subtitle="Наведите камеру на QR-код на экране собеседника."
           onScan={handleScanResult}
           onClose={() => setScannerMode(null)}
         />

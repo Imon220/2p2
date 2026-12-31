@@ -14,21 +14,22 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 24
+          package-manager-cache: false
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Read app version from package.json
         id: meta
@@ -67,7 +68,7 @@ jobs:
         run: cp android/app/outputs/apk/debug/app-debug.apk "klyuch-v${{ steps.meta.outputs.version }}.apk"
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: klyuch-v${{ steps.meta.outputs.version }}-apk
           path: klyuch-v${{ steps.meta.outputs.version }}.apk

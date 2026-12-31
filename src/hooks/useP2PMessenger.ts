@@ -146,14 +146,53 @@ function filterExtraCandidates(sdp: string, candidates: string[]): string[] {
   return extra;
 }
 
-function collectIceCandidates(pc: RTCPeerConnection, timeoutMs = 2200): Promise<string[]> {
+function buildVideoConstraints(facing: 'user' | 'environment'): MediaTrackConstraints {
+  return {
+    facingMode: { ideal: facing },
+    width: { ideal: 1280, max: 1920 },
+    height: { ideal: 720, max: 1080 },
+    frameRate: { ideal: 30, max: 30 },
+  };
+}
+
+async function applyHighQualityEncoding(pc: RTCPeerConnection): Promise<void> {
+  const senders = pc.getSenders();
+  for (const sender of senders) {
+    if (!sender.track) continue;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      if (sender.track.kind === 'video') {
+        params.encodings[0].maxBitrate = 2_000_000; // 2 Mbps HD video
+        params.encodings[0].maxFramerate = 30;
+        params.degradationPreference = 'maintain-resolution';
+      } else if (sender.track.kind === 'audio') {
+        params.encodings[0].maxBitrate = 64_000;
+      }
+      await sender.setParameters(params);
+    } catch {
+      // Browser may ignore optional encoding parameters
+    }
+  }
+}
+
+function collectIceCandidates(
+  pc: RTCPeerConnection,
+  timeoutMs = 2200,
+  fastForTrickle = false
+): Promise<string[]> {
   return new Promise((resolve) => {
     const candidates: string[] = [];
     let settled = false;
+    let fastTimer: number | null = null;
 
     const finish = () => {
       if (settled) return;
       settled = true;
+      window.clearTimeout(timer);
+      if (fastTimer !== null) window.clearTimeout(fastTimer);
       pc.removeEventListener('icegatheringstatechange', onState);
       pc.removeEventListener('icecandidate', onCand);
       resolve(candidates);
@@ -164,15 +203,21 @@ function collectIceCandidates(pc: RTCPeerConnection, timeoutMs = 2200): Promise<
     const onCand = (ev: RTCPeerConnectionIceEvent) => {
       if (ev.candidate && ev.candidate.candidate) {
         candidates.push(ev.candidate.candidate);
+        // For Nostr trickle-ICE, send SDP right after first public candidate instead of blocking
+        if (
+          fastForTrickle &&
+          fastTimer === null &&
+          (ev.candidate.candidate.includes('typ srflx') || ev.candidate.candidate.includes('typ relay'))
+        ) {
+          fastTimer = window.setTimeout(finish, 180);
+        }
       } else if (!ev.candidate) {
-        window.clearTimeout(timer);
         finish();
       }
     };
 
     const onState = () => {
       if (pc.iceGatheringState === 'complete') {
-        window.clearTimeout(timer);
         finish();
       }
     };
@@ -180,7 +225,6 @@ function collectIceCandidates(pc: RTCPeerConnection, timeoutMs = 2200): Promise<
     pc.addEventListener('icecandidate', onCand);
     pc.addEventListener('icegatheringstatechange', onState);
     if (pc.iceGatheringState === 'complete') {
-      window.clearTimeout(timer);
       finish();
     }
   });
@@ -1211,7 +1255,7 @@ export function useP2PMessenger() {
         return;
       }
 
-      if (existing && (existing.pc.connectionState === 'failed' || existing.pc.connectionState === 'closed' || existing.pc.connectionState === 'disconnected')) {
+      if (existing) {
         if (existing.pingTimer !== undefined) window.clearInterval(existing.pingTimer);
         existing.pc.close();
         sessionsRef.current.delete(contactId);
@@ -1362,9 +1406,9 @@ export function useP2PMessenger() {
             existingSession &&
             (existingSession.pc.connectionState === 'connecting' ||
               existingSession.pc.connectionState === 'new');
-          // Do not tear down an in-progress WebRTC handshake while DTLS/ICE is still negotiating
-          if (isActivelyConnecting && Date.now() - lastAttempt < 16000) return;
-          if (!isActivelyConnecting && Date.now() - lastAttempt < 6000) return;
+          // Keep an in-progress handshake alive briefly, but retry quickly if it stalls
+          if (isActivelyConnecting && Date.now() - lastAttempt < 10000) return;
+          if (!isActivelyConnecting && Date.now() - lastAttempt < 3500) return;
           negotiatingPeersRef.current.set(peerFp, Date.now());
 
           try {
@@ -1379,14 +1423,14 @@ export function useP2PMessenger() {
             const session = wirePeerConnection(pc, peerFp, relaySecret);
             sessionsRef.current.set(peerFp, session);
             setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'connecting' }));
-            scheduleConnectTimeout(peerFp, 16000);
+            scheduleConnectTimeout(peerFp, 14000);
 
             const dc = pc.createDataChannel('klyuch', { ordered: true });
             wireDataChannel(session, dc, peerFp);
 
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            const rawIce = await collectIceCandidates(pc, 1800);
+            const rawIce = await collectIceCandidates(pc, 480, true);
             const finalSdp = pc.localDescription?.sdp || offer.sdp || '';
             const ice = filterExtraCandidates(finalSdp, rawIce);
 
@@ -1404,7 +1448,7 @@ export function useP2PMessenger() {
         } else {
           // Non-initiator gently reminds initiator that it is online (throttled)
           const lastReply = lastHereReplyRef.current.get(peerFp) || 0;
-          if (Date.now() - lastReply < 4000) return;
+          if (Date.now() - lastReply < 2500) return;
           lastHereReplyRef.current.set(peerFp, Date.now());
           await nostrRef.current?.publish(relaySecret, {
             t: 'here',
@@ -1429,7 +1473,7 @@ export function useP2PMessenger() {
         }
 
         const lastAttempt = negotiatingPeersRef.current.get(peerFp) || 0;
-        if (Date.now() - lastAttempt < 2500) return;
+        if (Date.now() - lastAttempt < 800) return;
         negotiatingPeersRef.current.set(peerFp, Date.now());
 
         try {
@@ -1444,7 +1488,7 @@ export function useP2PMessenger() {
           const session = wirePeerConnection(pc, peerFp, relaySecret);
           sessionsRef.current.set(peerFp, session);
           setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'connecting' }));
-          scheduleConnectTimeout(peerFp, 16000);
+          scheduleConnectTimeout(peerFp, 14000);
 
           pc.ondatachannel = (ev) => {
             wireDataChannel(session, ev.channel, peerFp);
@@ -1458,7 +1502,7 @@ export function useP2PMessenger() {
 
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
-          const rawIce = await collectIceCandidates(pc, 1800);
+          const rawIce = await collectIceCandidates(pc, 480, true);
           const finalSdp = pc.localDescription?.sdp || answer.sdp || '';
           const ice = filterExtraCandidates(finalSdp, rawIce);
 
@@ -1517,23 +1561,23 @@ export function useP2PMessenger() {
       if (!active) return;
       setConnectedRelayCount(client.getConnectedRelayCount());
       publishHereForDisconnected();
-    }, 1500);
+    }, 800);
 
     const retryTimer = window.setTimeout(() => {
       if (!active) return;
       setConnectedRelayCount(client.getConnectedRelayCount());
       publishHereForDisconnected();
-    }, 4000);
+    }, 2200);
 
     const statusPoll = window.setInterval(() => {
       if (!active) return;
       setConnectedRelayCount(client.getConnectedRelayCount());
-    }, 3000);
+    }, 2500);
 
     const heartbeat = window.setInterval(() => {
       if (!active) return;
       publishHereForDisconnected();
-    }, 10000);
+    }, 7000);
 
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -1624,7 +1668,7 @@ export function useP2PMessenger() {
           noiseSuppression: true,
           autoGainControl: true,
         },
-        video: mode === 'video' ? { facingMode: 'user' } : false,
+        video: mode === 'video' ? buildVideoConstraints('user') : false,
       });
 
       localStreamRef.current = stream;
@@ -1633,6 +1677,7 @@ export function useP2PMessenger() {
       stream.getTracks().forEach((track) => {
         session.pc.addTrack(track, stream);
       });
+      await applyHighQualityEncoding(session.pc);
 
       const callId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const offer = await session.pc.createOffer();
@@ -1678,7 +1723,7 @@ export function useP2PMessenger() {
           noiseSuppression: true,
           autoGainControl: true,
         },
-        video: cur.mode === 'video' ? { facingMode: 'user' } : false,
+        video: cur.mode === 'video' ? buildVideoConstraints('user') : false,
       });
 
       // Guard if caller cancelled while user was responding to permission prompt
@@ -1696,6 +1741,7 @@ export function useP2PMessenger() {
       stream.getTracks().forEach((track) => {
         session.pc.addTrack(track, stream);
       });
+      await applyHighQualityEncoding(session.pc);
 
       const answer = await session.pc.createAnswer();
       await session.pc.setLocalDescription(answer);
@@ -1768,11 +1814,11 @@ export function useP2PMessenger() {
 
     try {
       const newVideoStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { exact: nextFacing } },
+        video: { ...buildVideoConstraints(nextFacing), facingMode: { exact: nextFacing } },
         audio: false,
       }).catch(() =>
         navigator.mediaDevices.getUserMedia({
-          video: { facingMode: nextFacing },
+          video: buildVideoConstraints(nextFacing),
           audio: false,
         })
       );
@@ -1787,6 +1833,9 @@ export function useP2PMessenger() {
       const videoSender = session?.pc.getSenders().find((s) => s.track?.kind === 'video');
       if (videoSender) {
         await videoSender.replaceTrack(newTrack);
+        if (session) {
+          await applyHighQualityEncoding(session.pc);
+        }
       }
 
       if (oldTrack) {
@@ -1860,7 +1909,7 @@ export function useP2PMessenger() {
           : { blob: file, name: file.name || 'file', mime: file.type || 'application/octet-stream' };
 
       if (prepared.blob.size > MAX_FILE_SIZE_BYTES) {
-        throw new Error('Файл больше 15 МБ — уменьшите размер для прямой передачи.');
+        throw new Error('Файл больше 50 МБ — уменьшите размер для прямой передачи.');
       }
 
       // Compute safe raw chunk size under SCTP maxMessageSize (accounting for base64 + JSON overhead)

@@ -7,6 +7,7 @@ import {
   Clock,
   Download,
   FileText,
+  Image as ImageIcon,
   Loader2,
   Mic,
   Paperclip,
@@ -101,6 +102,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 }) => {
   const [draft, setDraft] = useState('');
   const [showKeyInfo, setShowKeyInfo] = useState(false);
+  const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [callError, setCallError] = useState('');
   const [callStarting, setCallStarting] = useState(false);
@@ -116,7 +118,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const recordTimerRef = useRef<number | null>(null);
   const cancelRecordRef = useRef(false);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const rawFileInputRef = useRef<HTMLInputElement | null>(null);
   const listEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -173,13 +176,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    asOriginalFile: boolean
+  ) => {
     const input = e.target;
     const file = input.files?.[0];
+    setShowAttachMenu(false);
     if (!file) return;
     setCallError('');
     try {
-      await onSendFile(file);
+      await onSendFile(file, asOriginalFile ? 'file' : 'image');
     } catch (err) {
       setCallError(err instanceof Error ? err.message : 'Не удалось отправить файл.');
     } finally {
@@ -695,14 +702,60 @@ export const ChatView: React.FC<ChatViewProps> = ({
       {/* Messenger Composer Bar */}
       <form
         onSubmit={handleSubmit}
-        className="flex shrink-0 items-center gap-2 border-t border-slate-200/90 bg-white px-2.5 py-2 pb-safe dark:border-slate-800 dark:bg-slate-900"
+        className="relative flex shrink-0 items-center gap-2 border-t border-slate-200/90 bg-white px-2.5 py-2 pb-safe dark:border-slate-800 dark:bg-slate-900"
       >
         <input
-          ref={fileInputRef}
+          ref={photoInputRef}
           type="file"
-          onChange={handleFileChange}
+          accept="image/*"
+          onChange={(e) => handleFileChange(e, false)}
           className="hidden"
         />
+        <input
+          ref={rawFileInputRef}
+          type="file"
+          onChange={(e) => handleFileChange(e, true)}
+          className="hidden"
+        />
+
+        {showAttachMenu && (
+          <>
+            <div
+              className="fixed inset-0 z-20"
+              onClick={() => setShowAttachMenu(false)}
+            />
+            <div className="absolute bottom-[calc(100%+8px)] left-2.5 z-30 w-60 overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAttachMenu(false);
+                  photoInputRef.current?.click();
+                }}
+                className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-700"
+              >
+                <ImageIcon className="h-4 w-4 text-teal-700 dark:text-teal-400" />
+                <div>
+                  <p className="leading-tight">Фото (быстро)</p>
+                  <p className="text-[11px] font-normal text-slate-500 dark:text-slate-400">Со сжатием для чата</p>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAttachMenu(false);
+                  rawFileInputRef.current?.click();
+                }}
+                className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-700"
+              >
+                <FileText className="h-4 w-4 text-teal-700 dark:text-teal-400" />
+                <div>
+                  <p className="leading-tight">Файл без сжатия</p>
+                  <p className="text-[11px] font-normal text-slate-500 dark:text-slate-400">Оригинал до 50 МБ</p>
+                </div>
+              </button>
+            </div>
+          </>
+        )}
 
         {isRecording ? (
           <>
@@ -734,9 +787,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <button
               type="button"
               disabled={!isConnected}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => setShowAttachMenu((v) => !v)}
               aria-label="Прикрепить фото или файл"
-              title={isConnected ? 'Прикрепить фото или файл (до 15 МБ)' : 'Доступно после подключения'}
+              title={isConnected ? 'Прикрепить фото или файл без сжатия' : 'Доступно после подключения'}
               className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full text-slate-600 transition hover:bg-slate-100 disabled:opacity-30 dark:text-slate-300 dark:hover:bg-slate-800"
             >
               <Paperclip className="h-5 w-5" />

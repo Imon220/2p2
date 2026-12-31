@@ -8,9 +8,18 @@ import {VitePWA} from 'vite-plugin-pwa';
 export default defineConfig(() => {
   const rawBase = process.env.VITE_BASE_PATH || '/';
   const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as {
+    version?: string;
+  };
+  const appVersion = pkg.version || '2.0.0';
+  const buildDate = new Date().toISOString().slice(0, 10);
 
   return {
     base,
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __BUILD_DATE__: JSON.stringify(buildDate),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -19,12 +28,15 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: base,
+          lang: 'ru',
           name: 'Ключ — P2P Звонки и Чат',
           short_name: 'Ключ',
           description: 'Прямые P2P звонки и сообщения без сервера через QR-код и криптоключ.',
           theme_color: '#0D151C',
           background_color: '#0D151C',
           display: 'standalone',
+          orientation: 'portrait',
+          categories: ['social', 'communication'],
           start_url: base,
           scope: base,
           icons: [

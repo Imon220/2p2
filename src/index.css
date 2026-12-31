@@ -9,6 +9,12 @@
   body {
     font-family: 'Manrope', -apple-system, BlinkMacSystemFont, sans-serif;
     -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+
+  button,
+  a {
+    touch-action: manipulation;
   }
 
   .font-mono {

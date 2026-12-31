@@ -36,6 +36,7 @@ import {
   base64ToUint8Array,
   blobToDataUrl,
 } from '../utils/mediaTransfer';
+import { showAppNotification } from '../utils/notifications';
 import { playMessageChime, startRingtone, stopRingtone } from '../utils/ringtone';
 
 const STORAGE_IDENTITY = 'klyuch_identity_v1';
@@ -887,6 +888,10 @@ export function useP2PMessenger() {
 
           if (packet.type === 'msg') {
             playMessageChime();
+            const peerName = contactsRef.current.find((c) => c.id === cid)?.displayName || 'Ключ';
+            if (document.visibilityState !== 'visible' || !document.hasFocus()) {
+              void showAppNotification(peerName, packet.text, `msg-${cid}`);
+            }
             appendMessage(
               cid,
               {
@@ -1031,6 +1036,14 @@ export function useP2PMessenger() {
             }
             session.pendingOfferSdp = packet.sdp;
             startRingtone();
+            const callerName = contactsRef.current.find((c) => c.id === cid)?.displayName || 'Собеседник';
+            if (document.visibilityState !== 'visible' || !document.hasFocus()) {
+              void showAppNotification(
+                packet.mode === 'video' ? `Видеозвонок: ${callerName}` : `Звонок: ${callerName}`,
+                'Нажмите, чтобы ответить',
+                `call-${packet.callId}`
+              );
+            }
             setActiveCall({
               callId: packet.callId,
               contactId: cid,
@@ -1644,6 +1657,56 @@ export function useP2PMessenger() {
       let existingSession = sessionsRef.current.get(peerFp);
       let isAlreadyOpen = existingSession?.dc?.readyState === 'open';
 
+      if (signal.t === 'msg') {
+        if (signal.to !== me.fingerprint) return;
+        const alreadyExists = (messagesRef.current[peerFp] || []).some((m) => m.id === signal.id);
+        if (!alreadyExists) {
+          upsertContact(peerFp, signal.name, signal.words, undefined, undefined, false, relaySecret);
+          const isRecent = Date.now() - signal.ts < 2 * 60 * 1000;
+          if (isRecent) playMessageChime();
+          if (document.visibilityState !== 'visible' || !document.hasFocus()) {
+            void showAppNotification(signal.name || 'Ключ', signal.text, `msg-${peerFp}`);
+          }
+          appendMessage(
+            peerFp,
+            {
+              id: signal.id,
+              contactId: peerFp,
+              sender: 'peer',
+              text: signal.text,
+              timestamp: signal.ts,
+              status: 'delivered',
+              kind: 'text',
+            },
+            true
+          );
+        }
+        // Confirm receipt via offline mailbox so sender gets double-check even across separate sessions
+        void nostrRef.current?.publishMailbox(relaySecret, {
+          t: 'msg-ack',
+          from: me.fingerprint,
+          to: peerFp,
+          id: signal.id,
+          ts: Date.now(),
+        });
+        return;
+      }
+
+      if (signal.t === 'msg-ack') {
+        if (signal.to !== me.fingerprint) return;
+        setMessagesByContact((prev) => {
+          const list = prev[peerFp] || [];
+          if (!list.some((m) => m.id === signal.id && m.status !== 'delivered')) return prev;
+          return {
+            ...prev,
+            [peerFp]: list.map((m) =>
+              m.id === signal.id ? { ...m, status: 'delivered' } : m
+            ),
+          };
+        });
+        return;
+      }
+
       if (signal.t === 'bye') {
         lastPeerSeenRef.current.delete(peerFp);
         earlyIceRef.current.delete(peerFp);
@@ -1978,6 +2041,7 @@ export function useP2PMessenger() {
     };
 
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onOnline);
     window.addEventListener('online', onOnline);
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('beforeunload', onPageHide);
@@ -1989,11 +2053,13 @@ export function useP2PMessenger() {
       window.clearInterval(statusPoll);
       window.clearInterval(heartbeat);
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onOnline);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('beforeunload', onPageHide);
     };
   }, [
+    appendMessage,
     myFingerprint,
     networkMode,
     relayConfig.enabled,
@@ -2036,6 +2102,42 @@ export function useP2PMessenger() {
       if (session?.dc?.readyState === 'open') {
         const pkt: DataPacket = { type: 'msg', id, text: clean, ts };
         session.dc.send(JSON.stringify(pkt));
+        return true;
+      }
+
+      // Peer is offline — send E2EE message to stored Nostr mailbox (kind 1059) so they get it on next open
+      const me = identityRef.current;
+      const contact = contactsRef.current.find((c) => c.id === contactId);
+      if (
+        me &&
+        contact?.relaySecret &&
+        networkModeRef.current === 'internet' &&
+        relayConfigRef.current.enabled &&
+        nostrRef.current
+      ) {
+        void nostrRef.current
+          .publishMailbox(contact.relaySecret, {
+            t: 'msg',
+            from: me.fingerprint,
+            to: contactId,
+            id,
+            text: clean,
+            name: me.displayName,
+            words: me.safetyWords,
+            ts,
+          })
+          .then((ok) => {
+            if (!ok) return;
+            setMessagesByContact((prev) => {
+              const list = prev[contactId] || [];
+              return {
+                ...prev,
+                [contactId]: list.map((m) =>
+                  m.id === id && m.status === 'sending' ? { ...m, status: 'sent' } : m
+                ),
+              };
+            });
+          });
         return true;
       }
       return false;
@@ -2491,6 +2593,93 @@ export function useP2PMessenger() {
     [disconnectContact]
   );
 
+  const exportBackupData = useCallback((): string => {
+    const sanitizedMessages: Record<string, ChatMessage[]> = {};
+    for (const [cid, list] of Object.entries(messagesRef.current)) {
+      sanitizedMessages[cid] = list.slice(-200).map((m) => {
+        if (
+          m.mediaDataUrl &&
+          (m.mediaDataUrl.length > 180_000 || m.mediaDataUrl.startsWith('blob:'))
+        ) {
+          const { mediaDataUrl: _drop, ...rest } = m;
+          return { ...rest, transferProgress: undefined };
+        }
+        return { ...m, transferProgress: undefined };
+      });
+    }
+    return JSON.stringify(
+      {
+        app: 'klyuch-p2p',
+        backupVersion: 1,
+        exportedAt: Date.now(),
+        identity: identityRef.current,
+        contacts: contactsRef.current,
+        messagesByContact: sanitizedMessages,
+        turnConfig: turnConfigRef.current,
+        relayConfig: relayConfigRef.current,
+        routeProfiles: routeProfilesRef.current,
+      },
+      null,
+      2
+    );
+  }, []);
+
+  const importBackupData = useCallback((rawJson: string): { contactsCount: number } => {
+    const parsed = JSON.parse(rawJson) as {
+      app?: string;
+      identity?: Identity;
+      contacts?: Contact[];
+      messagesByContact?: Record<string, ChatMessage[]>;
+      turnConfig?: TurnConfig;
+      relayConfig?: RelayConfig;
+      routeProfiles?: Record<string, PeerRouteProfile>;
+    };
+    if (parsed.app !== 'klyuch-p2p' || !parsed.identity?.fingerprint) {
+      throw new Error('Файл не похож на резервную копию «Ключ».');
+    }
+
+    sessionsRef.current.forEach((s) => {
+      if (s.pingTimer !== undefined) window.clearInterval(s.pingTimer);
+      try {
+        s.pc.close();
+      } catch {
+        // ignore
+      }
+    });
+    sessionsRef.current.clear();
+
+    setIdentity(parsed.identity);
+    const nextContacts = Array.isArray(parsed.contacts) ? parsed.contacts : [];
+    setContacts(nextContacts);
+    if (parsed.messagesByContact && typeof parsed.messagesByContact === 'object') {
+      setMessagesByContact(parsed.messagesByContact);
+    }
+    if (parsed.turnConfig && typeof parsed.turnConfig === 'object') {
+      setTurnConfig(parsed.turnConfig);
+    }
+    if (parsed.relayConfig && typeof parsed.relayConfig === 'object') {
+      setRelayConfig(parsed.relayConfig);
+    }
+    if (parsed.routeProfiles && typeof parsed.routeProfiles === 'object') {
+      setRouteProfiles(parsed.routeProfiles);
+    }
+    setConnectionStatuses({});
+    setContactPhases({});
+    negotiatingPeersRef.current.clear();
+    lastHereReplyRef.current.clear();
+    setRelayEpoch((n) => n + 1);
+    return { contactsCount: nextContacts.length };
+  }, []);
+
+  const clearRouteMemory = useCallback(() => {
+    setRouteProfiles({});
+    try {
+      localStorage.removeItem(STORAGE_ROUTES);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const onlinePresence: Record<string, PeerPresence> = {};
   contacts.forEach((c) => {
     if (connectionStatuses[c.id] === 'connected') {
@@ -2555,5 +2744,8 @@ export function useP2PMessenger() {
     regenerateKeyPair,
     disconnectContact,
     deleteContact,
+    exportBackupData,
+    importBackupData,
+    clearRouteMemory,
   };
 }

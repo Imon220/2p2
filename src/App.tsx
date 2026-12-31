@@ -14,8 +14,10 @@ import { ChatView } from './components/ChatView';
 import { ConnectView } from './components/ConnectView';
 import { IdentityView } from './components/IdentityView';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { APP_DISPLAY_VERSION } from './constants/version';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { useP2PMessenger } from './hooks/useP2PMessenger';
+import { useWakeLock } from './hooks/useWakeLock';
 
 type MainTab = 'chats' | 'connect' | 'settings';
 
@@ -69,7 +71,12 @@ export default function App() {
     updateDisplayName,
     regenerateKeyPair,
     deleteContact,
+    exportBackupData,
+    importBackupData,
+    clearRouteMemory,
   } = useP2PMessenger();
+
+  useWakeLock(activeCall?.status === 'active');
 
   const isOnline = useOnlineStatus();
   const [activeTab, setActiveTab] = useState<MainTab>('chats');
@@ -124,6 +131,12 @@ export default function App() {
   };
 
   const totalUnread = contacts.reduce((sum, c) => sum + c.unreadCount, 0);
+
+  useEffect(() => {
+    document.title =
+      totalUnread > 0 ? `(${totalUnread}) Ключ — P2P Звонки и Чат` : 'Ключ — P2P Звонки и Чат';
+  }, [totalUnread]);
+
   const onlineContacts = useMemo(
     () => contacts.filter((c) => onlinePresence[c.id] === 'p2p' || onlinePresence[c.id] === 'relay'),
     [contacts, onlinePresence]
@@ -139,9 +152,14 @@ export default function App() {
         }`}
       >
         <div className="flex items-center gap-3 min-w-0">
-          <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-            Ключ
-          </span>
+          <div className="flex items-baseline gap-1.5 shrink-0">
+            <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
+              Ключ
+            </span>
+            <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 tabular-nums whitespace-nowrap">
+              {APP_DISPLAY_VERSION}
+            </span>
+          </div>
           {networkMode === 'internet' && relayConfig.enabled && contacts.some((c) => c.relaySecret) && (
             <span
               className={`hidden sm:inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${
@@ -456,6 +474,7 @@ export default function App() {
               relayConfig={relayConfig}
               connectedRelayCount={connectedRelayCount}
               totalRelayCount={totalRelayCount}
+              routeMemoryCount={Object.keys(routeProfiles).length}
               isDark={isDark}
               onToggleTheme={() => setIsDark((prev) => !prev)}
               onUpdateName={updateDisplayName}
@@ -463,6 +482,9 @@ export default function App() {
               onUpdateRelayConfig={setRelayConfig}
               onReconnectRelays={reconnectRelays}
               onRegenerateKey={regenerateKeyPair}
+              onExportBackup={exportBackupData}
+              onImportBackup={importBackupData}
+              onClearRouteMemory={clearRouteMemory}
             />
           )}
 

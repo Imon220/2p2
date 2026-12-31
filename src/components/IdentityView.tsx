@@ -1,7 +1,27 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Copy, Moon, Radio, RefreshCw, Server, Sun } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Bell,
+  Check,
+  Copy,
+  Download,
+  Info,
+  Moon,
+  Radio,
+  RefreshCw,
+  Server,
+  Sun,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { APP_BUILD_DATE, APP_DISPLAY_VERSION } from '../constants/version';
 import type { Identity, RelayConfig, TurnConfig } from '../types';
+import { checkForAppUpdate, isRunningAsStandalone } from '../utils/appUpdate';
 import { DEFAULT_NOSTR_RELAYS } from '../utils/nostrSignaling';
+import {
+  getNotificationPermission,
+  requestNotificationPermission,
+  type NotificationPermState,
+} from '../utils/notifications';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface IdentityViewProps {
@@ -10,6 +30,7 @@ interface IdentityViewProps {
   relayConfig: RelayConfig;
   connectedRelayCount: number;
   totalRelayCount: number;
+  routeMemoryCount: number;
   isDark: boolean;
   onToggleTheme: () => void;
   onUpdateName: (name: string) => void;
@@ -17,6 +38,9 @@ interface IdentityViewProps {
   onUpdateRelayConfig: (cfg: RelayConfig) => void;
   onReconnectRelays: () => void;
   onRegenerateKey: () => void;
+  onExportBackup: () => string;
+  onImportBackup: (rawJson: string) => { contactsCount: number };
+  onClearRouteMemory: () => void;
 }
 
 export const IdentityView: React.FC<IdentityViewProps> = ({
@@ -25,6 +49,7 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   relayConfig,
   connectedRelayCount,
   totalRelayCount,
+  routeMemoryCount,
   isDark,
   onToggleTheme,
   onUpdateName,
@@ -32,6 +57,9 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   onUpdateRelayConfig,
   onReconnectRelays,
   onRegenerateKey,
+  onExportBackup,
+  onImportBackup,
+  onClearRouteMemory,
 }) => {
   const [nameInput, setNameInput] = useState(identity.displayName);
   const [savedName, setSavedName] = useState(false);
@@ -43,6 +71,14 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
 
   const [relayDraft, setRelayDraft] = useState<RelayConfig>(relayConfig);
   const [savedRelay, setSavedRelay] = useState(false);
+
+  const [backupStatus, setBackupStatus] = useState('');
+  const [backupError, setBackupError] = useState('');
+  const [updateStatus, setUpdateStatus] = useState('');
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [notifPerm, setNotifPerm] = useState<NotificationPermState>(() => getNotificationPermission());
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+  const isStandalone = isRunningAsStandalone();
 
   useEffect(() => {
     setNameInput(identity.displayName);
@@ -93,6 +129,61 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
     } catch {
       // ignore
     }
+  };
+
+  const handleExportBackup = () => {
+    setBackupError('');
+    setBackupStatus('');
+    try {
+      const json = onExportBackup();
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `klyuch-backup-${APP_DISPLAY_VERSION}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setBackupStatus('Резервная копия сохранена');
+      window.setTimeout(() => setBackupStatus(''), 2500);
+    } catch {
+      setBackupError('Не удалось создать файл резервной копии.');
+    }
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) return;
+    setBackupError('');
+    setBackupStatus('');
+    try {
+      const text = await file.text();
+      const res = onImportBackup(text);
+      setBackupStatus(`Восстановлено · контактов: ${res.contactsCount}`);
+      window.setTimeout(() => setBackupStatus(''), 3500);
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : 'Ошибка чтения резервной копии.');
+    } finally {
+      input.value = '';
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    setUpdateStatus('');
+    const result = await checkForAppUpdate();
+    if (result === 'updated') {
+      setUpdateStatus('Найдено обновление — перезапуск...');
+    } else if (result === 'unsupported') {
+      setUpdateStatus('Обновление доступно через новый APK / страницу');
+    } else {
+      setUpdateStatus('У вас последняя версия');
+    }
+    setCheckingUpdate(false);
+    window.setTimeout(() => setUpdateStatus(''), 3500);
   };
 
   return (
@@ -325,6 +416,52 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
         )}
       </form>
 
+      {/* Backup & Transfer (PWA <-> APK) */}
+      <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-3">
+        <div>
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Резервная копия и перенос в APK
+          </h2>
+          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            Сохраните ключ, контакты, настройки TURN/реле и текстовую историю, чтобы перенести всё без повторного сканирования QR.
+          </p>
+        </div>
+
+        <input
+          ref={importInputRef}
+          type="file"
+          accept="application/json,.json"
+          onChange={handleImportFile}
+          className="hidden"
+        />
+
+        <div className="flex flex-wrap items-center gap-2.5 pt-1">
+          <button
+            type="button"
+            onClick={handleExportBackup}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-full bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-600 whitespace-nowrap"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Экспорт копии</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => importInputRef.current?.click()}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-full border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>Импорт копии</span>
+          </button>
+        </div>
+
+        {backupStatus && (
+          <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">{backupStatus}</p>
+        )}
+        {backupError && (
+          <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{backupError}</p>
+        )}
+      </div>
+
       {/* App Install & Key Reset */}
       <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-3">
         <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -332,6 +469,35 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
         </h2>
         <div className="flex flex-wrap items-center gap-2.5 pt-1">
           <PWAInstallButton />
+          {notifPerm !== 'unsupported' && (
+            <button
+              type="button"
+              onClick={async () => {
+                const next = await requestNotificationPermission();
+                setNotifPerm(next);
+              }}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-full border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Bell className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
+              <span>
+                {notifPerm === 'granted'
+                  ? 'Уведомления включены'
+                  : notifPerm === 'denied'
+                    ? 'Уведомления запрещены'
+                    : 'Включить уведомления'}
+              </span>
+            </button>
+          )}
+          {routeMemoryCount > 0 && (
+            <button
+              type="button"
+              onClick={onClearRouteMemory}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-full border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Сбросить маршруты ({routeMemoryCount})</span>
+            </button>
+          )}
           {!confirmReset ? (
             <button
               type="button"
@@ -363,6 +529,37 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
             </div>
           )}
         </div>
+      </div>
+
+      {/* About & Version */}
+      <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Info className="h-5 w-5 shrink-0 text-teal-700 dark:text-teal-400" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Ключ {APP_DISPLAY_VERSION}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Сборка {APP_BUILD_DATE} · {isStandalone ? 'Установленное приложение / APK' : 'Веб-версия (PWA)'}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCheckUpdate}
+            disabled={checkingUpdate}
+            className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-full border border-slate-200 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+            <span>Обновления</span>
+          </button>
+        </div>
+
+        {updateStatus && (
+          <p className="text-xs text-teal-700 dark:text-teal-400">{updateStatus}</p>
+        )}
       </div>
     </div>
   );

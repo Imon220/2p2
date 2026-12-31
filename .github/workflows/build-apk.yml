@@ -65,7 +65,7 @@ jobs:
           ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Rename APK with version
-        run: cp android/app/outputs/apk/debug/app-debug.apk "klyuch-v${{ steps.meta.outputs.version }}.apk"
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk "klyuch-v${{ steps.meta.outputs.version }}.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v6

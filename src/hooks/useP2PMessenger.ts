@@ -35,7 +35,6 @@ import {
   arrayBufferToBase64,
   base64ToUint8Array,
   blobToDataUrl,
-  compressImageIfNeeded,
 } from '../utils/mediaTransfer';
 import { playMessageChime, startRingtone, stopRingtone } from '../utils/ringtone';
 
@@ -60,7 +59,7 @@ const DEFAULT_RELAY_CONFIG: RelayConfig = {
 };
 
 type DataPacket =
-  | { type: 'hello'; fp: string; name: string; words: string }
+  | { type: 'hello'; fp: string; name: string; words: string; bootId?: string }
   | { type: 'ping'; ts: number }
   | { type: 'pong'; ts: number }
   | { type: 'msg'; id: string; text: string; ts: number }
@@ -92,7 +91,7 @@ interface IncomingTransfer {
   size: number;
   totalChunks: number;
   receivedChunks: number;
-  chunks: Array<string | undefined>;
+  chunks: Array<Uint8Array | undefined>;
   ts: number;
   durationSec?: number;
 }
@@ -109,6 +108,8 @@ interface PeerSession {
   lastPongAt?: number;
   usedRelayPolicy?: boolean;
   iceRestarted?: boolean;
+  peerBootId?: string;
+  openedAt?: number;
 }
 
 function getIceConfig(
@@ -141,6 +142,8 @@ function getIceConfig(
   return {
     iceServers,
     iceCandidatePoolSize: 6,
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
     iceTransportPolicy: forceRelay && hasTurn ? 'relay' : 'all',
   };
 }
@@ -363,6 +366,12 @@ export function useP2PMessenger() {
   const lastHereReplyRef = useRef<Map<string, number>>(new Map());
   const lastPeerSeenRef = useRef<Map<string, number>>(new Map());
   const routeProfilesRef = useRef<Record<string, PeerRouteProfile>>(routeProfiles);
+  const bootIdRef = useRef<string>(
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  );
+  const earlyIceRef = useRef<Map<string, Array<{ cand: RTCIceCandidateInit; ts: number }>>>(
+    new Map()
+  );
 
   useEffect(() => {
     routeProfilesRef.current = routeProfiles;
@@ -751,15 +760,32 @@ export function useP2PMessenger() {
             stopKeepalive();
             return;
           }
-          // Detect dead/sleeping peer tab promptly after ~45s of silence
+          // Detect dead/sleeping peer tab promptly after ~22s of silence and free the session
           if (session.contactId && sessionsRef.current.get(session.contactId) !== session) {
             stopKeepalive();
             return;
           }
-          if (session.lastPongAt && Date.now() - session.lastPongAt > 45000 && dc.bufferedAmount === 0) {
+          if (session.lastPongAt && Date.now() - session.lastPongAt > 22000 && dc.bufferedAmount === 0) {
             stopKeepalive();
-            if (session.contactId && sessionsRef.current.get(session.contactId) === session) {
-              setConnectionStatuses((prev) => ({ ...prev, [session.contactId!]: 'disconnected' }));
+            const deadCid = session.contactId;
+            if (deadCid && sessionsRef.current.get(deadCid) === session) {
+              sessionsRef.current.delete(deadCid);
+              lastPeerSeenRef.current.delete(deadCid);
+              setLastPeerSeenAt((prev) => {
+                const copy = { ...prev };
+                delete copy[deadCid];
+                return copy;
+              });
+              setConnectionStatuses((prev) => ({ ...prev, [deadCid]: 'disconnected' }));
+              setContactPhases((prev) => ({ ...prev, [deadCid]: 'idle' }));
+              if (activeCallRef.current?.contactId === deadCid) {
+                finishCallLocally('ended');
+              }
+              try {
+                session.pc.close();
+              } catch {
+                // ignore
+              }
             }
             return;
           }
@@ -768,11 +794,12 @@ export function useP2PMessenger() {
           } catch {
             stopKeepalive();
           }
-        }, 15000);
+        }, 8000);
       };
 
       dc.onopen = () => {
         clearHandshakeTimer();
+        session.openedAt = Date.now();
         startKeepalive();
         const me = identityRef.current;
         if (me) {
@@ -781,6 +808,7 @@ export function useP2PMessenger() {
             fp: me.fingerprint,
             name: me.displayName,
             words: me.safetyWords,
+            bootId: bootIdRef.current,
           };
           dc.send(JSON.stringify(hello));
         }
@@ -835,6 +863,8 @@ export function useP2PMessenger() {
             clearDisconnectTimer(packet.fp);
             clearConnectTimer(packet.fp);
             session.lastPongAt = Date.now();
+            session.openedAt = session.openedAt || Date.now();
+            if (packet.bootId) session.peerBootId = packet.bootId;
             session.contactId = packet.fp;
             sessionsRef.current.set(packet.fp, session);
             if (pendingOfferSessionRef.current === session) {
@@ -926,7 +956,7 @@ export function useP2PMessenger() {
             const transfer = incomingTransfersRef.current.get(packet.id);
             if (!transfer) return;
             if (transfer.chunks[packet.index] === undefined) {
-              transfer.chunks[packet.index] = packet.data;
+              transfer.chunks[packet.index] = base64ToUint8Array(packet.data);
               transfer.receivedChunks += 1;
             }
             const pct = Math.min(99, Math.round((transfer.receivedChunks / transfer.totalChunks) * 100));
@@ -950,9 +980,8 @@ export function useP2PMessenger() {
 
             const parts: BlobPart[] = [];
             for (let i = 0; i < transfer.totalChunks; i++) {
-              const b64 = transfer.chunks[i];
-              if (!b64) continue;
-              const arr = base64ToUint8Array(b64);
+              const arr = transfer.chunks[i];
+              if (!arr) continue;
               parts.push(arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength) as ArrayBuffer);
             }
             const blob = new Blob(parts, { type: transfer.mime || 'application/octet-stream' });
@@ -1430,6 +1459,7 @@ export function useP2PMessenger() {
             name: me.displayName,
             words: me.safetyWords,
             ts: Date.now(),
+            bootId: bootIdRef.current,
           });
         }
       } catch (err) {
@@ -1488,6 +1518,8 @@ export function useP2PMessenger() {
         name: me.displayName,
         words: me.safetyWords,
         ts: Date.now(),
+        bootId: bootIdRef.current,
+        force: true,
       });
     },
     [reconnectRelays, scheduleConnectTimeout]
@@ -1540,8 +1572,21 @@ export function useP2PMessenger() {
     const secrets = roomSecretsKey.split(',').filter(Boolean);
     const relays = parseRelayList(relayConfig.relays);
 
-    const flushPendingIce = async (session: PeerSession) => {
-      if (!session.pc.remoteDescription || session.pendingIce.length === 0) return;
+    const flushPendingIce = async (session: PeerSession, peerFp?: string) => {
+      if (!session.pc.remoteDescription) return;
+      if (peerFp) {
+        const early = earlyIceRef.current.get(peerFp);
+        if (early && early.length > 0) {
+          earlyIceRef.current.delete(peerFp);
+          const now = Date.now();
+          for (const item of early) {
+            if (now - item.ts < 15000) {
+              await session.pc.addIceCandidate(item.cand).catch(() => {});
+            }
+          }
+        }
+      }
+      if (session.pendingIce.length === 0) return;
       const queued = session.pendingIce.splice(0, session.pendingIce.length);
       for (const cand of queued) {
         await session.pc.addIceCandidate(cand).catch(() => {});
@@ -1557,6 +1602,7 @@ export function useP2PMessenger() {
         name: me.displayName,
         words: me.safetyWords,
         ts: Date.now(),
+        bootId: bootIdRef.current,
       };
 
       const targetSecrets = new Set<string>();
@@ -1575,16 +1621,32 @@ export function useP2PMessenger() {
       });
     };
 
+    const closeDeadSession = (peerFp: string, session: PeerSession) => {
+      if (session.pingTimer !== undefined) {
+        window.clearInterval(session.pingTimer);
+        session.pingTimer = undefined;
+      }
+      if (sessionsRef.current.get(peerFp) === session) {
+        sessionsRef.current.delete(peerFp);
+      }
+      try {
+        session.pc.close();
+      } catch {
+        // ignore
+      }
+    };
+
     const handleSignal = async (relaySecret: string, signal: RelaySignal) => {
       const me = identityRef.current;
       if (!me || signal.from === me.fingerprint) return;
 
       const peerFp = signal.from;
-      const existingSession = sessionsRef.current.get(peerFp);
-      const isAlreadyOpen = existingSession?.dc?.readyState === 'open';
+      let existingSession = sessionsRef.current.get(peerFp);
+      let isAlreadyOpen = existingSession?.dc?.readyState === 'open';
 
       if (signal.t === 'bye') {
         lastPeerSeenRef.current.delete(peerFp);
+        earlyIceRef.current.delete(peerFp);
         setLastPeerSeenAt((prev) => {
           const copy = { ...prev };
           delete copy[peerFp];
@@ -1616,27 +1678,63 @@ export function useP2PMessenger() {
           setLastConnectedContactId(peerFp);
         }
 
-        if (isAlreadyOpen) return;
+        if (isAlreadyOpen && existingSession) {
+          // If peer restarted app (new bootId) or manually pressed Retry (force), drop zombie channel immediately
+          const peerRebooted = Boolean(
+            signal.bootId &&
+              existingSession.peerBootId &&
+              signal.bootId !== existingSession.peerBootId
+          );
+          if (peerRebooted || signal.force) {
+            closeDeadSession(peerFp, existingSession);
+            existingSession = undefined;
+            isAlreadyOpen = false;
+            negotiatingPeersRef.current.delete(peerFp);
+          } else {
+            // Verify live channel immediately with a fast ping; if silent after 1.8s, close zombie
+            const probeSentAt = Date.now();
+            try {
+              existingSession.dc?.send(JSON.stringify({ type: 'ping', ts: probeSentAt } satisfies DataPacket));
+              const checkedSession = existingSession;
+              window.setTimeout(() => {
+                if (
+                  sessionsRef.current.get(peerFp) === checkedSession &&
+                  checkedSession.dc?.readyState === 'open' &&
+                  (checkedSession.lastPongAt || 0) < probeSentAt
+                ) {
+                  closeDeadSession(peerFp, checkedSession);
+                  setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'disconnected' }));
+                  setContactPhases((prev) => ({ ...prev, [peerFp]: 'searching' }));
+                  publishHereForDisconnected();
+                }
+              }, 1800);
+            } catch {
+              closeDeadSession(peerFp, existingSession);
+              existingSession = undefined;
+              isAlreadyOpen = false;
+            }
+            return;
+          }
+        }
 
         // Deterministic initiator avoids WebRTC offer glare
         const isInitiator = me.fingerprint > peerFp;
         if (isInitiator) {
           const lastAttempt = negotiatingPeersRef.current.get(peerFp) || 0;
-          const isActivelyConnecting =
+          const hasAnswerAlready = existingSession?.pc.signalingState === 'stable';
+          const isActivelyCheckingIce =
             existingSession &&
+            hasAnswerAlready &&
             (existingSession.pc.connectionState === 'connecting' ||
               existingSession.pc.connectionState === 'new');
-          // Keep an in-progress handshake alive briefly, but retry quickly if it stalls
-          if (isActivelyConnecting && Date.now() - lastAttempt < 10000) return;
-          if (!isActivelyConnecting && Date.now() - lastAttempt < 3500) return;
+          // Hold active ICE checks up to 9s, but retry lost offer/answer after just 3.5s
+          if (isActivelyCheckingIce && Date.now() - lastAttempt < 9000) return;
+          if (!isActivelyCheckingIce && Date.now() - lastAttempt < 3500) return;
           negotiatingPeersRef.current.set(peerFp, Date.now());
 
           try {
             if (existingSession) {
-              if (existingSession.pingTimer !== undefined) {
-                window.clearInterval(existingSession.pingTimer);
-              }
-              existingSession.pc.close();
+              closeDeadSession(peerFp, existingSession);
             }
 
             const route = routeProfilesRef.current[peerFp];
@@ -1648,6 +1746,7 @@ export function useP2PMessenger() {
             );
             const session = wirePeerConnection(pc, peerFp, relaySecret);
             session.usedRelayPolicy = preferRelay;
+            if (signal.bootId) session.peerBootId = signal.bootId;
             sessionsRef.current.set(peerFp, session);
             setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'connecting' }));
             scheduleConnectTimeout(peerFp, 14000);
@@ -1657,7 +1756,7 @@ export function useP2PMessenger() {
 
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            const rawIce = await collectIceCandidates(pc, 480, true);
+            const rawIce = await collectIceCandidates(pc, 900, true);
             const finalSdp = pc.localDescription?.sdp || offer.sdp || '';
             const ice = filterExtraCandidates(finalSdp, rawIce);
 
@@ -1668,6 +1767,7 @@ export function useP2PMessenger() {
               sdp: finalSdp,
               ice,
               ts: Date.now(),
+              bootId: bootIdRef.current,
             });
           } catch {
             negotiatingPeersRef.current.delete(peerFp);
@@ -1683,6 +1783,7 @@ export function useP2PMessenger() {
             name: me.displayName,
             words: me.safetyWords,
             ts: Date.now(),
+            bootId: bootIdRef.current,
           });
         }
         return;
@@ -1702,7 +1803,7 @@ export function useP2PMessenger() {
             }
             const answer = await existingSession.pc.createAnswer();
             await existingSession.pc.setLocalDescription(answer);
-            const rawIce = await collectIceCandidates(existingSession.pc, 420, true);
+            const rawIce = await collectIceCandidates(existingSession.pc, 900, true);
             const finalSdp = existingSession.pc.localDescription?.sdp || answer.sdp || '';
             const ice = filterExtraCandidates(finalSdp, rawIce);
             await nostrRef.current?.publish(relaySecret, {
@@ -1712,6 +1813,7 @@ export function useP2PMessenger() {
               sdp: finalSdp,
               ice,
               ts: Date.now(),
+              bootId: bootIdRef.current,
             });
             return;
           } catch {
@@ -1719,7 +1821,19 @@ export function useP2PMessenger() {
           }
         }
 
-        if (isAlreadyOpen) return;
+        if (isAlreadyOpen && existingSession) {
+          const peerRebooted = Boolean(
+            signal.bootId &&
+              existingSession.peerBootId &&
+              signal.bootId !== existingSession.peerBootId
+          );
+          const isNewerOffer = signal.ts > (existingSession.openedAt || 0) + 1500;
+          if (!peerRebooted && !isNewerOffer) return;
+          closeDeadSession(peerFp, existingSession);
+          existingSession = undefined;
+          isAlreadyOpen = false;
+        }
+
         const matchedInvite = pendingInviteSecretRef.current === relaySecret;
         if (matchedInvite) {
           setPendingInviteSecret('');
@@ -1733,10 +1847,7 @@ export function useP2PMessenger() {
 
         try {
           if (existingSession) {
-            if (existingSession.pingTimer !== undefined) {
-              window.clearInterval(existingSession.pingTimer);
-            }
-            existingSession.pc.close();
+            closeDeadSession(peerFp, existingSession);
           }
 
           const route = routeProfilesRef.current[peerFp];
@@ -1748,6 +1859,7 @@ export function useP2PMessenger() {
           );
           const session = wirePeerConnection(pc, peerFp, relaySecret);
           session.usedRelayPolicy = preferRelay;
+          if (signal.bootId) session.peerBootId = signal.bootId;
           sessionsRef.current.set(peerFp, session);
           setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'connecting' }));
           scheduleConnectTimeout(peerFp, 14000);
@@ -1760,11 +1872,11 @@ export function useP2PMessenger() {
           for (const cand of signal.ice) {
             await pc.addIceCandidate({ candidate: cand, sdpMid: '0', sdpMLineIndex: 0 }).catch(() => {});
           }
-          await flushPendingIce(session);
+          await flushPendingIce(session, peerFp);
 
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
-          const rawIce = await collectIceCandidates(pc, 480, true);
+          const rawIce = await collectIceCandidates(pc, 900, true);
           const finalSdp = pc.localDescription?.sdp || answer.sdp || '';
           const ice = filterExtraCandidates(finalSdp, rawIce);
 
@@ -1775,6 +1887,7 @@ export function useP2PMessenger() {
             sdp: finalSdp,
             ice,
             ts: Date.now(),
+            bootId: bootIdRef.current,
           });
         } catch {
           negotiatingPeersRef.current.delete(peerFp);
@@ -1785,12 +1898,13 @@ export function useP2PMessenger() {
       if (signal.t === 'answer') {
         const session = sessionsRef.current.get(peerFp);
         if (!session || session.pc.signalingState !== 'have-local-offer') return;
+        if (signal.bootId) session.peerBootId = signal.bootId;
         try {
           await session.pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
           for (const cand of signal.ice) {
             await session.pc.addIceCandidate({ candidate: cand, sdpMid: '0', sdpMLineIndex: 0 }).catch(() => {});
           }
-          await flushPendingIce(session);
+          await flushPendingIce(session, peerFp);
         } catch {
           // ignore stale answer
         }
@@ -1799,7 +1913,12 @@ export function useP2PMessenger() {
 
       if (signal.t === 'ice') {
         const session = sessionsRef.current.get(peerFp);
-        if (!session) return;
+        if (!session) {
+          const list = earlyIceRef.current.get(peerFp) || [];
+          list.push({ cand: signal.cand, ts: Date.now() });
+          earlyIceRef.current.set(peerFp, list.slice(-24));
+          return;
+        }
         if (!session.pc.remoteDescription) {
           session.pendingIce.push(signal.cand);
           return;
@@ -1852,7 +1971,7 @@ export function useP2PMessenger() {
     const onPageHide = () => {
       const me = identityRef.current;
       if (!me || !nostrRef.current) return;
-      const bye: RelaySignal = { t: 'bye', from: me.fingerprint, ts: Date.now() };
+      const bye: RelaySignal = { t: 'bye', from: me.fingerprint, ts: Date.now(), bootId: bootIdRef.current };
       contactsRef.current.forEach((c) => {
         if (c.relaySecret) nostrRef.current?.publishBestEffort(c.relaySecret, bye);
       });
@@ -2177,13 +2296,15 @@ export function useP2PMessenger() {
       const kind: 'image' | 'file' | 'audio' =
         kindOverride || (file.type.startsWith('image/') ? 'image' : file.type.startsWith('audio/') ? 'audio' : 'file');
 
-      const prepared =
-        kind === 'image'
-          ? await compressImageIfNeeded(file)
-          : { blob: file, name: file.name || 'file', mime: file.type || 'application/octet-stream' };
+      // Always send files and photos byte-for-byte in original quality without compression
+      const prepared = {
+        blob: file,
+        name: file.name || (kind === 'image' ? 'photo' : 'file'),
+        mime: file.type || 'application/octet-stream',
+      };
 
       if (prepared.blob.size > MAX_FILE_SIZE_BYTES) {
-        throw new Error('Файл больше 50 МБ — уменьшите размер для прямой передачи.');
+        throw new Error('Файл больше 100 МБ — уменьшите размер для прямой передачи.');
       }
 
       // Compute safe raw chunk size under SCTP maxMessageSize (accounting for base64 + JSON overhead)
@@ -2286,6 +2407,7 @@ export function useP2PMessenger() {
           await waitForBufferDrain();
 
           const slice = buffer.slice(i * chunkSize, (i + 1) * chunkSize);
+          session.lastPongAt = Date.now();
           dc.send(
             JSON.stringify({
               type: 'file-chunk',
@@ -2375,7 +2497,7 @@ export function useP2PMessenger() {
       onlinePresence[c.id] = 'p2p';
     } else {
       const seenAt = lastPeerSeenAt[c.id];
-      if (seenAt && presenceNow - seenAt < 25000) {
+      if (connectedRelayCount > 0 && seenAt && presenceNow - seenAt < 18000) {
         onlinePresence[c.id] = 'relay';
       } else {
         onlinePresence[c.id] = 'offline';

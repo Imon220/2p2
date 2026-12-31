@@ -13,10 +13,10 @@ export const DEFAULT_NOSTR_RELAYS = [
 const SIGNAL_EVENT_KIND = 20001;
 
 export type RelaySignal =
-  | { t: 'here'; from: string; name: string; words: string; ts: number }
-  | { t: 'bye'; from: string; ts: number }
-  | { t: 'offer'; from: string; to: string; sdp: string; ice: string[]; ts: number; restart?: boolean }
-  | { t: 'answer'; from: string; to: string; sdp: string; ice: string[]; ts: number }
+  | { t: 'here'; from: string; name: string; words: string; ts: number; bootId?: string; force?: boolean }
+  | { t: 'bye'; from: string; ts: number; bootId?: string }
+  | { t: 'offer'; from: string; to: string; sdp: string; ice: string[]; ts: number; restart?: boolean; bootId?: string }
+  | { t: 'answer'; from: string; to: string; sdp: string; ice: string[]; ts: number; bootId?: string }
   | { t: 'ice'; from: string; to: string; cand: RTCIceCandidateInit; ts: number };
 
 interface DerivedRoom {

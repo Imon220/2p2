@@ -209,12 +209,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
     asOriginalFile: boolean
   ) => {
     const input = e.target;
-    const file = input.files?.[0];
+    const files = input.files ? Array.from(input.files) : [];
     setShowAttachMenu(false);
-    if (!file) return;
+    if (files.length === 0) return;
     setCallError('');
     try {
-      await onSendFile(file, asOriginalFile ? 'file' : 'image');
+      for (const file of files) {
+        await onSendFile(file, asOriginalFile ? 'file' : 'image');
+      }
     } catch (err) {
       setCallError(err instanceof Error ? err.message : 'Не удалось отправить файл.');
     } finally {
@@ -596,7 +598,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         : 'rounded-bl-sm bg-white text-slate-900 dark:bg-slate-800/95 dark:text-slate-100'
                     }`}
                   >
-                    {/* Image bubble */}
+                    {/* Image bubble (original uncompressed) */}
                     {m.kind === 'image' && (
                       <div className="space-y-1.5">
                         {m.mediaDataUrl ? (
@@ -605,7 +607,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             onClick={() =>
                               setLightboxImage({
                                 src: m.mediaDataUrl!,
-                                name: m.mediaName || 'photo.jpg',
+                                name: m.mediaName || 'photo',
                               })
                             }
                             className="block overflow-hidden rounded-xl"
@@ -625,11 +627,28 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             <FileText className="h-4 w-4 shrink-0" />
                             <span>
                               {isTransferring
-                                ? `Загрузка фото: ${m.transferProgress}%`
+                                ? `Передача оригинала: ${m.transferProgress}%`
                                 : 'Фото было доступно до перезагрузки'}
                             </span>
                           </div>
                         )}
+                        <div className="flex items-center justify-between gap-2 text-[11px] opacity-85">
+                          <span className="truncate">
+                            {m.mediaName ? `${m.mediaName} · ` : ''}
+                            {formatFileSize(m.mediaSize)}
+                          </span>
+                          {m.mediaDataUrl && (
+                            <a
+                              href={m.mediaDataUrl}
+                              download={m.mediaName || 'photo'}
+                              aria-label="Скачать оригинал"
+                              className="inline-flex shrink-0 items-center gap-1 underline-offset-2 hover:underline"
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>Оригинал</span>
+                            </a>
+                          )}
+                        </div>
                         {isTransferring && (
                           <div className="h-1 w-full overflow-hidden rounded-full bg-black/20">
                             <div
@@ -666,44 +685,74 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       </div>
                     )}
 
-                    {/* File bubble */}
+                    {/* Whole file bubble (manager mode — zero compression) */}
                     {m.kind === 'file' && (
-                      <div className="flex min-w-[200px] items-center gap-3 py-0.5">
-                        <div
-                          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
-                            isMe
-                              ? 'bg-teal-800/70'
-                              : 'bg-teal-50 text-teal-700 dark:bg-slate-700 dark:text-teal-300'
-                          }`}
-                        >
-                          <FileText className="h-5 w-5" />
+                      <div className="min-w-[210px] space-y-1.5 py-0.5">
+                        <div className="flex items-center gap-3">
+                          {m.mediaDataUrl && m.mediaMime?.startsWith('image/') ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLightboxImage({
+                                  src: m.mediaDataUrl!,
+                                  name: m.mediaName || 'file',
+                                })
+                              }
+                              className="h-11 w-11 shrink-0 overflow-hidden rounded-xl ring-1 ring-black/10"
+                              title="Открыть предпросмотр"
+                            >
+                              <img
+                                src={m.mediaDataUrl}
+                                alt={m.mediaName || 'Файл'}
+                                className="h-full w-full object-cover"
+                              />
+                            </button>
+                          ) : (
+                            <div
+                              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                                isMe
+                                  ? 'bg-teal-800/70'
+                                  : 'bg-teal-50 text-teal-700 dark:bg-slate-700 dark:text-teal-300'
+                              }`}
+                            >
+                              <FileText className="h-5 w-5" />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold">
+                              {m.mediaName || m.text}
+                            </p>
+                            <p
+                              className={`text-[11px] tabular-nums ${
+                                isMe ? 'text-teal-100/85' : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {formatFileSize(m.mediaSize)} · без сжатия
+                              {isTransferring ? ` · ${m.transferProgress}%` : ''}
+                            </p>
+                          </div>
+                          {m.mediaDataUrl && (
+                            <a
+                              href={m.mediaDataUrl}
+                              download={m.mediaName || 'file'}
+                              aria-label="Скачать файл"
+                              className={`flex min-h-[38px] min-w-[38px] shrink-0 items-center justify-center rounded-full transition ${
+                                isMe
+                                  ? 'bg-teal-800/70 text-white hover:bg-teal-900'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-700 dark:text-slate-200'
+                              }`}
+                            >
+                              <Download className="h-4 w-4" />
+                            </a>
+                          )}
                         </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-semibold">
-                            {m.mediaName || m.text}
-                          </p>
-                          <p
-                            className={`text-[11px] tabular-nums ${
-                              isMe ? 'text-teal-100/85' : 'text-slate-500 dark:text-slate-400'
-                            }`}
-                          >
-                            {formatFileSize(m.mediaSize)}
-                            {isTransferring ? ` · ${m.transferProgress}%` : ''}
-                          </p>
-                        </div>
-                        {m.mediaDataUrl && (
-                          <a
-                            href={m.mediaDataUrl}
-                            download={m.mediaName || 'file'}
-                            aria-label="Скачать файл"
-                            className={`flex min-h-[38px] min-w-[38px] shrink-0 items-center justify-center rounded-full transition ${
-                              isMe
-                                ? 'bg-teal-800/70 text-white hover:bg-teal-900'
-                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-700 dark:text-slate-200'
-                            }`}
-                          >
-                            <Download className="h-4 w-4" />
-                          </a>
+                        {isTransferring && (
+                          <div className="h-1 w-full overflow-hidden rounded-full bg-black/20">
+                            <div
+                              className="h-full bg-white/90 transition-all"
+                              style={{ width: `${m.transferProgress}%` }}
+                            />
+                          </div>
                         )}
                       </div>
                     )}
@@ -739,12 +788,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
           ref={photoInputRef}
           type="file"
           accept="image/*"
+          multiple
           onChange={(e) => handleFileChange(e, false)}
           className="hidden"
         />
         <input
           ref={rawFileInputRef}
           type="file"
+          multiple
           onChange={(e) => handleFileChange(e, true)}
           className="hidden"
         />
@@ -755,21 +806,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               className="fixed inset-0 z-20"
               onClick={() => setShowAttachMenu(false)}
             />
-            <div className="absolute bottom-[calc(100%+8px)] left-2.5 z-30 w-60 overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-800">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowAttachMenu(false);
-                  photoInputRef.current?.click();
-                }}
-                className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-700"
-              >
-                <ImageIcon className="h-4 w-4 text-teal-700 dark:text-teal-400" />
-                <div>
-                  <p className="leading-tight">Фото (быстро)</p>
-                  <p className="text-[11px] font-normal text-slate-500 dark:text-slate-400">Со сжатием для чата</p>
-                </div>
-              </button>
+            <div className="absolute bottom-[calc(100%+8px)] left-2.5 z-30 w-64 overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-800">
               <button
                 type="button"
                 onClick={() => {
@@ -780,8 +817,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
               >
                 <FileText className="h-4 w-4 text-teal-700 dark:text-teal-400" />
                 <div>
-                  <p className="leading-tight">Файл без сжатия</p>
-                  <p className="text-[11px] font-normal text-slate-500 dark:text-slate-400">Оригинал до 50 МБ</p>
+                  <p className="leading-tight">Выбрать файлы (менеджер)</p>
+                  <p className="text-[11px] font-normal text-slate-500 dark:text-slate-400">Целиком без сжатия · до 100 МБ</p>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAttachMenu(false);
+                  photoInputRef.current?.click();
+                }}
+                className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-700"
+              >
+                <ImageIcon className="h-4 w-4 text-teal-700 dark:text-teal-400" />
+                <div>
+                  <p className="leading-tight">Фото из галереи (оригинал)</p>
+                  <p className="text-[11px] font-normal text-slate-500 dark:text-slate-400">Без сжатия, с показом в чате</p>
                 </div>
               </button>
             </div>

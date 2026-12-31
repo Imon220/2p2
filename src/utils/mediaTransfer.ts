@@ -1,5 +1,5 @@
-export const CHUNK_SIZE_BYTES = 8192; // 8 KB raw bytes (~10.9 KB base64 JSON, safe under 16 KB SCTP limit)
-export const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB limit for direct P2P DataChannel transfer
+export const CHUNK_SIZE_BYTES = 10240; // 10 KB raw bytes (~13.7 KB base64 JSON, safe under 16 KB SCTP limit)
+export const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB limit for direct whole-file P2P transfer
 
 export function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);

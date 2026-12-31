@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const appVersion = process.env.APP_VERSION || '2.0.0';
+const appVersion = process.env.APP_VERSION || '2.2.0';
 const buildNumber = Number.parseInt(process.env.BUILD_NUMBER || '1', 10) || 1;
 
 const manifestPath = path.resolve('android/app/src/main/AndroidManifest.xml');
@@ -128,10 +128,13 @@ const mainActivityJava = `package app.klyuch.p2p;
 import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import java.util.ArrayList;
 import java.util.List;
@@ -142,8 +145,23 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        configureSystemBars();
         requestRuntimePermissions();
         startBackgroundService();
+    }
+
+    private void configureSystemBars() {
+        try {
+            WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
+            int barColor = Color.parseColor("#0D151C");
+            getWindow().setStatusBarColor(barColor);
+            getWindow().setNavigationBarColor(barColor);
+            WindowInsetsControllerCompat controller =
+                new WindowInsetsControllerCompat(getWindow(), getWindow().getDecorView());
+            controller.setAppearanceLightStatusBars(false);
+            controller.setAppearanceLightNavigationBars(false);
+        } catch (Exception ignored) {
+        }
     }
 
     private void requestRuntimePermissions() {
@@ -190,6 +208,30 @@ const gradlePath = path.resolve('android/app/build.gradle');
 let gradle = fs.readFileSync(gradlePath, 'utf8');
 gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${buildNumber}`);
 gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${appVersion}"`);
+
+const keystorePath = process.env.ANDROID_KEYSTORE_PATH;
+const keystorePassword = process.env.ANDROID_KEYSTORE_PASSWORD;
+const keyAlias = process.env.ANDROID_KEY_ALIAS;
+const keyPassword = process.env.ANDROID_KEY_PASSWORD;
+
+if (keystorePath && keystorePassword && keyAlias && keyPassword && !gradle.includes('signingConfigs {')) {
+  const signingBlock = `    signingConfigs {
+        release {
+            storeFile file("${keystorePath.replace(/\\/g, '/')}")
+            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias System.getenv("ANDROID_KEY_ALIAS")
+            keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+        }
+    }
+    buildTypes {`;
+  gradle = gradle.replace('    buildTypes {', signingBlock);
+  gradle = gradle.replace(
+    /release\s*\{/,
+    'release {\n            signingConfig signingConfigs.release'
+  );
+  console.log('Release signing configuration applied from environment.');
+}
+
 fs.writeFileSync(gradlePath, gradle, 'utf8');
 
 console.log(`Android native config applied: version=${appVersion}, build=${buildNumber}`);

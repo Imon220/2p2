@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   MessageSquare,
   Plus,
   QrCode,
+  RefreshCw,
   Search,
   Settings,
   UserPlus,
@@ -17,7 +18,9 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { APP_DISPLAY_VERSION } from './constants/version';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { useP2PMessenger } from './hooks/useP2PMessenger';
+import { usePullToRefresh } from './hooks/usePullToRefresh';
 import { useWakeLock } from './hooks/useWakeLock';
+import { checkForAppUpdate } from './utils/appUpdate';
 
 type MainTab = 'chats' | 'connect' | 'settings';
 
@@ -60,6 +63,7 @@ export default function App() {
     reconnectRelays,
     resetHandshake,
     sendMessage,
+    deleteMessage,
     sendFileMessage,
     startCall,
     acceptIncomingCall,
@@ -69,6 +73,7 @@ export default function App() {
     switchCamera,
     markContactRead,
     updateDisplayName,
+    renameContact,
     regenerateKeyPair,
     deleteContact,
     exportBackupData,
@@ -142,12 +147,63 @@ export default function App() {
     [contacts, onlinePresence]
   );
   const isMobileChatOpen = activeTab === 'chats' && !!selectedContact;
+  const navDepthRef = useRef(0);
+  const tabRef = useRef(activeTab);
+  const selectedRef = useRef(selectedContactId);
+
+  useEffect(() => {
+    tabRef.current = activeTab;
+    selectedRef.current = selectedContactId;
+  }, [activeTab, selectedContactId]);
+
+  // Keep a lightweight history entry while inside a chat or secondary tab so Android Back navigates inside the app
+  useEffect(() => {
+    const insideView = Boolean(selectedContactId || activeTab !== 'chats');
+    if (insideView && navDepthRef.current === 0) {
+      window.history.pushState({ klyuchView: true }, '');
+      navDepthRef.current = 1;
+    } else if (!insideView && navDepthRef.current > 0) {
+      navDepthRef.current = 0;
+    }
+  }, [activeTab, selectedContactId]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (document.body.dataset.klyuchOverlay === '1') {
+        return;
+      }
+      if (selectedRef.current) {
+        setSelectedContactId(null);
+        navDepthRef.current = 0;
+      } else if (tabRef.current !== 'chats') {
+        setActiveTab('chats');
+        navDepthRef.current = 0;
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const handleGlobalRefresh = async () => {
+    reconnectRelays();
+    await checkForAppUpdate();
+  };
+
+  const chatsPull = usePullToRefresh<HTMLDivElement>({
+    enabled: activeTab === 'chats' && !selectedContact,
+    onRefresh: handleGlobalRefresh,
+  });
+
+  const settingsPull = usePullToRefresh<HTMLElement>({
+    enabled: activeTab === 'settings',
+    onRefresh: handleGlobalRefresh,
+  });
 
   return (
     <div className="flex h-[100dvh] w-full flex-col bg-slate-50 text-slate-900 dark:bg-[#0B1016] dark:text-slate-100 overflow-hidden">
       {/* Desktop Top Header / Mobile Compact Header */}
       <header
-        className={`shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900 ${
+        className={`shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 pt-safe pb-2.5 dark:border-slate-800 dark:bg-slate-900 ${
           isMobileChatOpen ? 'hidden lg:flex' : 'flex'
         }`}
       >
@@ -300,7 +356,31 @@ export default function App() {
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto pb-20 lg:pb-4">
+          <div ref={chatsPull.containerRef} className="flex-1 overflow-y-auto pb-20 lg:pb-4">
+            {(chatsPull.pullDistance > 0 || chatsPull.isRefreshing) && (
+              <div
+                className="flex items-center justify-center overflow-hidden transition-[height] duration-150"
+                style={{ height: `${Math.max(chatsPull.pullDistance, chatsPull.isRefreshing ? 48 : 0)}px` }}
+              >
+                <div className="inline-flex items-center gap-2 rounded-full bg-slate-100 px-3 py-1.5 text-xs font-medium text-teal-700 dark:bg-slate-800 dark:text-teal-300">
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${chatsPull.isRefreshing ? 'animate-spin' : ''}`}
+                    style={
+                      chatsPull.isRefreshing
+                        ? undefined
+                        : { transform: `rotate(${Math.round(chatsPull.progress * 180)}deg)` }
+                    }
+                  />
+                  <span>
+                    {chatsPull.isRefreshing
+                      ? 'Обновление сети...'
+                      : chatsPull.isReady
+                        ? 'Отпустите для обновления'
+                        : 'Потяните для обновления'}
+                  </span>
+                </div>
+              </div>
+            )}
             {contacts.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center px-6 py-16 text-center">
                 <div className="flex h-16 w-16 items-center justify-center rounded-full bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-400">
@@ -442,10 +522,35 @@ export default function App() {
 
         {/* Right Workspace */}
         <main
+          ref={settingsPull.containerRef}
           className={`min-w-0 flex-1 overflow-y-auto ${
             activeTab === 'chats' && !selectedContact ? 'hidden lg:flex lg:flex-col' : 'flex flex-col'
           }`}
         >
+          {activeTab === 'settings' && (settingsPull.pullDistance > 0 || settingsPull.isRefreshing) && (
+            <div
+              className="flex shrink-0 items-center justify-center overflow-hidden transition-[height] duration-150"
+              style={{ height: `${Math.max(settingsPull.pullDistance, settingsPull.isRefreshing ? 48 : 0)}px` }}
+            >
+              <div className="inline-flex items-center gap-2 rounded-full bg-white px-3 py-1.5 text-xs font-medium text-teal-700 shadow-sm dark:bg-slate-800 dark:text-teal-300">
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${settingsPull.isRefreshing ? 'animate-spin' : ''}`}
+                  style={
+                    settingsPull.isRefreshing
+                      ? undefined
+                      : { transform: `rotate(${Math.round(settingsPull.progress * 180)}deg)` }
+                  }
+                />
+                <span>
+                  {settingsPull.isRefreshing
+                    ? 'Обновление и проверка...'
+                    : settingsPull.isReady
+                      ? 'Отпустите для обновления'
+                      : 'Потяните для обновления'}
+                </span>
+              </div>
+            </div>
+          )}
           {activeTab === 'connect' && (
             <ConnectView
               networkMode={networkMode}
@@ -503,7 +608,8 @@ export default function App() {
               externalCallError={callError}
               onDismissCallError={() => setCallError('')}
               onBack={() => setSelectedContactId(null)}
-              onSendMessage={(text) => sendMessage(selectedContact.id, text)}
+              onSendMessage={(text, replyTo) => sendMessage(selectedContact.id, text, replyTo)}
+              onDeleteMessage={(msgId) => deleteMessage(selectedContact.id, msgId)}
               onSendFile={(file, kind, durationSec) =>
                 sendFileMessage(selectedContact.id, file, kind, durationSec)
               }
@@ -515,6 +621,7 @@ export default function App() {
                 deleteContact(selectedContact.id);
                 setSelectedContactId(null);
               }}
+              onRenameContact={(name) => renameContact(selectedContact.id, name)}
             />
           )}
 

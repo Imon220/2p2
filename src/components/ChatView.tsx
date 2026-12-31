@@ -5,6 +5,7 @@ import {
   Check,
   CheckCheck,
   Clock,
+  Copy,
   Download,
   FileText,
   Image as ImageIcon,
@@ -14,6 +15,7 @@ import {
   Phone,
   QrCode,
   RefreshCw,
+  Reply,
   Send,
   Settings,
   ShieldCheck,
@@ -29,6 +31,7 @@ import type {
   Contact,
   PeerPresence,
   PeerRouteProfile,
+  ReplyQuote,
 } from '../types';
 import { formatFileSize } from '../utils/mediaTransfer';
 
@@ -46,7 +49,8 @@ interface ChatViewProps {
   externalCallError?: string;
   onDismissCallError?: () => void;
   onBack: () => void;
-  onSendMessage: (text: string) => void;
+  onSendMessage: (text: string, replyTo?: ReplyQuote) => void;
+  onDeleteMessage?: (messageId: string) => void;
   onSendFile: (
     file: File,
     kindOverride?: 'image' | 'file' | 'audio',
@@ -57,6 +61,7 @@ interface ChatViewProps {
   onOpenConnect: () => void;
   onOpenSettings: () => void;
   onDeleteContact: () => void;
+  onRenameContact?: (name: string) => void;
 }
 
 function getSupportedAudioMime(): string {
@@ -104,15 +109,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onDismissCallError,
   onBack,
   onSendMessage,
+  onDeleteMessage,
   onSendFile,
   onStartCall,
   onReconnect,
   onOpenConnect,
   onOpenSettings,
   onDeleteContact,
+  onRenameContact,
 }) => {
   const [draft, setDraft] = useState('');
+  const [replyingTo, setReplyingTo] = useState<ReplyQuote | null>(null);
+  const [actionMsg, setActionMsg] = useState<ChatMessage | null>(null);
+  const [copiedToast, setCopiedToast] = useState(false);
   const [showKeyInfo, setShowKeyInfo] = useState(false);
+  const [contactNameDraft, setContactNameDraft] = useState(contact.displayName);
+  const [contactNameSaved, setContactNameSaved] = useState(false);
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [callError, setCallError] = useState('');
@@ -181,11 +193,81 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return seen || 'не в сети';
   }, [connectedRelayCount, contact.lastTimestamp, contact.relaySecret, isConnected, lastSeenAt, phase, presence, relayEnabled, routeProfile?.lastRttMs, status, transportLabel]);
 
+  const hasOverlay = Boolean(lightboxImage || showKeyInfo || showAttachMenu || actionMsg);
+  const overlayPushedRef = useRef(false);
+
+  useEffect(() => {
+    setReplyingTo(null);
+    setActionMsg(null);
+  }, [contact.id]);
+
+  // Android Back button closes open lightbox / contact card / message menu before leaving chat
+  useEffect(() => {
+    if (hasOverlay) {
+      document.body.dataset.klyuchOverlay = '1';
+      if (!overlayPushedRef.current) {
+        window.history.pushState({ klyuchOverlay: true }, '');
+        overlayPushedRef.current = true;
+      }
+    } else {
+      delete document.body.dataset.klyuchOverlay;
+      overlayPushedRef.current = false;
+    }
+    return () => {
+      delete document.body.dataset.klyuchOverlay;
+    };
+  }, [hasOverlay]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (overlayPushedRef.current) {
+        overlayPushedRef.current = false;
+        delete document.body.dataset.klyuchOverlay;
+        setLightboxImage(null);
+        setShowKeyInfo(false);
+        setShowAttachMenu(false);
+        setActionMsg(null);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft.trim()) return;
-    onSendMessage(draft);
+    onSendMessage(draft, replyingTo || undefined);
     setDraft('');
+    setReplyingTo(null);
+  };
+
+  const handleCopyMessage = async (msg: ChatMessage) => {
+    try {
+      await navigator.clipboard.writeText(msg.text);
+      setCopiedToast(true);
+      window.setTimeout(() => setCopiedToast(false), 1600);
+    } catch {
+      // ignore
+    }
+    setActionMsg(null);
+  };
+
+  const handleStartReply = (msg: ChatMessage) => {
+    const snippet =
+      msg.kind === 'image'
+        ? `Фото${msg.mediaName ? `: ${msg.mediaName}` : ''}`
+        : msg.kind === 'file'
+          ? `Файл: ${msg.mediaName || msg.text}`
+          : msg.kind === 'audio'
+            ? 'Голосовое сообщение'
+            : msg.text.slice(0, 120);
+    setReplyingTo({
+      id: msg.id,
+      sender: msg.sender,
+      text: snippet,
+      kind: msg.kind,
+    });
+    setActionMsg(null);
   };
 
   const triggerCall = async (mode: 'audio' | 'video') => {
@@ -426,7 +508,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   return (
     <div className="flex h-full flex-col chat-wallpaper">
       {/* Messenger Top Header */}
-      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200/90 bg-white/95 px-2.5 py-2 backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/95">
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200/90 bg-white/95 px-2.5 pt-safe pb-2 backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/95">
         <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
@@ -441,6 +523,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
             type="button"
             onClick={() => {
               setConfirmDelete(false);
+              setContactNameDraft(contact.displayName);
+              setContactNameSaved(false);
               setShowKeyInfo(true);
             }}
             className="flex min-w-0 items-center gap-3 rounded-xl px-1.5 py-1 text-left transition hover:bg-slate-100/80 dark:hover:bg-slate-800/70"
@@ -592,12 +676,40 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   }`}
                 >
                   <div
-                    className={`max-w-[82%] sm:max-w-[68%] rounded-2xl px-3 py-2 text-[14.5px] leading-snug shadow-sm ${
+                    role="button"
+                    tabIndex={0}
+                    onClick={(e) => {
+                      const target = e.target as HTMLElement;
+                      if (target.closest('a, button, audio, input')) return;
+                      setActionMsg((prev) => (prev?.id === m.id ? null : m));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setActionMsg((prev) => (prev?.id === m.id ? null : m));
+                      }
+                    }}
+                    className={`max-w-[82%] sm:max-w-[68%] rounded-2xl px-3 py-2 text-[14.5px] leading-snug shadow-sm transition ${
                       isMe
                         ? 'rounded-br-sm bg-teal-700 text-white dark:bg-teal-700'
                         : 'rounded-bl-sm bg-white text-slate-900 dark:bg-slate-800/95 dark:text-slate-100'
-                    }`}
+                    } ${actionMsg?.id === m.id ? 'ring-2 ring-teal-400/70' : ''}`}
                   >
+                    {/* Quoted reply preview */}
+                    {m.replyTo && (
+                      <div
+                        className={`mb-1.5 rounded-lg border-l-2 px-2 py-1 text-[11.5px] leading-tight ${
+                          isMe
+                            ? 'border-teal-200/80 bg-black/15 text-teal-50'
+                            : 'border-teal-600 bg-slate-100 text-slate-700 dark:bg-slate-700/70 dark:text-slate-200'
+                        }`}
+                      >
+                        <p className="font-semibold text-[10.5px] opacity-90">
+                          {m.replyTo.sender === 'me' ? 'Вы' : contact.displayName}
+                        </p>
+                        <p className="truncate opacity-85">{m.replyTo.text}</p>
+                      </div>
+                    )}
                     {/* Image bubble (original uncompressed) */}
                     {m.kind === 'image' && (
                       <div className="space-y-1.5">
@@ -779,6 +891,85 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <div ref={listEndRef} />
       </div>
 
+      {/* Copied Toast */}
+      {copiedToast && (
+        <div className="pointer-events-none fixed bottom-24 left-1/2 z-40 -translate-x-1/2 rounded-full bg-slate-900/90 px-3.5 py-1.5 text-xs font-medium text-white shadow-lg dark:bg-slate-100 dark:text-slate-900">
+          Скопировано
+        </div>
+      )}
+
+      {/* Message Action Bar (tap any bubble) */}
+      {actionMsg && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-200/90 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/95">
+          <div className="flex items-center gap-1.5 overflow-x-auto">
+            <button
+              type="button"
+              onClick={() => handleStartReply(actionMsg)}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-white px-3 text-xs font-medium text-slate-800 shadow-sm hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-100"
+            >
+              <Reply className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+              <span>Ответить</span>
+            </button>
+            {(!actionMsg.kind || actionMsg.kind === 'text') && (
+              <button
+                type="button"
+                onClick={() => handleCopyMessage(actionMsg)}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-white px-3 text-xs font-medium text-slate-800 shadow-sm hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-100"
+              >
+                <Copy className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                <span>Копировать</span>
+              </button>
+            )}
+            {onDeleteMessage && (
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteMessage(actionMsg.id);
+                  if (replyingTo?.id === actionMsg.id) setReplyingTo(null);
+                  setActionMsg(null);
+                }}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-white px-3 text-xs font-medium text-rose-600 shadow-sm hover:bg-rose-50 dark:bg-slate-800 dark:text-rose-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Удалить</span>
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionMsg(null)}
+            aria-label="Закрыть меню"
+            className="flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-full text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Active Reply Quote Bar */}
+      {replyingTo && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-200/90 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex min-w-0 items-center gap-2 border-l-2 border-teal-600 pl-2.5">
+            <div className="min-w-0">
+              <p className="text-[11px] font-semibold text-teal-700 dark:text-teal-400">
+                Ответ · {replyingTo.sender === 'me' ? 'Вы' : contact.displayName}
+              </p>
+              <p className="truncate text-xs text-slate-600 dark:text-slate-300">
+                {replyingTo.text}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setReplyingTo(null)}
+            aria-label="Отменить ответ"
+            className="flex min-h-[34px] min-w-[34px] shrink-0 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
       {/* Messenger Composer Bar */}
       <form
         onSubmit={handleSubmit}
@@ -912,7 +1103,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       {/* Lightbox for full-size images */}
       {lightboxImage && (
         <div
-          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/90 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/90 p-4 pt-safe pb-safe backdrop-blur-sm"
           onClick={() => setLightboxImage(null)}
         >
           <div className="mb-3 flex w-full max-w-3xl items-center justify-between gap-3">
@@ -979,7 +1170,36 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <p className="text-xs text-slate-500 dark:text-slate-400">{headerSubtitle}</p>
             </div>
 
-            <div className="mt-5 space-y-3 rounded-2xl bg-slate-50 p-3.5 text-sm dark:bg-slate-800/70">
+            {onRenameContact && (
+              <form
+                className="mt-4 flex gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = contactNameDraft.trim();
+                  if (!trimmed) return;
+                  onRenameContact(trimmed);
+                  setContactNameSaved(true);
+                  window.setTimeout(() => setContactNameSaved(false), 1600);
+                }}
+              >
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={contactNameDraft}
+                  onChange={(e) => setContactNameDraft(e.target.value)}
+                  placeholder="Имя контакта"
+                  className="min-h-[40px] min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <button
+                  type="submit"
+                  className="min-h-[40px] shrink-0 rounded-xl bg-teal-700 px-3.5 text-xs font-semibold text-white hover:bg-teal-600 whitespace-nowrap"
+                >
+                  {contactNameSaved ? 'Готово' : 'Сохранить'}
+                </button>
+              </form>
+            )}
+
+            <div className="mt-4 space-y-3 rounded-2xl bg-slate-50 p-3.5 text-sm dark:bg-slate-800/70">
               <div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">Отпечаток ключа</p>
                 <p className="font-mono text-xs font-medium text-teal-700 dark:text-teal-400">

@@ -7,6 +7,13 @@ export interface Identity {
   createdAt: number;
 }
 
+export interface ReplyQuote {
+  id: string;
+  sender: 'me' | 'peer';
+  text: string;
+  kind?: ChatMessage['kind'];
+}
+
 export interface ChatMessage {
   id: string;
   contactId: string;
@@ -22,6 +29,7 @@ export interface ChatMessage {
   mediaSize?: number;
   mediaDataUrl?: string;
   transferProgress?: number;
+  replyTo?: ReplyQuote;
 }
 
 export interface TurnConfig {
@@ -41,6 +49,7 @@ export interface Contact {
   fingerprint: string;
   safetyWords: string;
   displayName: string;
+  nameLocked?: boolean;
   relaySecret?: string;
   lastMessage?: string;
   lastTimestamp?: number;

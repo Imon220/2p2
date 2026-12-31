@@ -1,6 +1,7 @@
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
 import { SimplePool, type SubCloser } from 'nostr-tools/pool';
 import type { Event as NostrEvent } from 'nostr-tools/core';
+import type { ReplyQuote } from '../types';
 
 export const DEFAULT_NOSTR_RELAYS = [
   'wss://relay.primal.net',
@@ -21,7 +22,7 @@ export type RelaySignal =
   | { t: 'offer'; from: string; to: string; sdp: string; ice: string[]; ts: number; restart?: boolean; bootId?: string }
   | { t: 'answer'; from: string; to: string; sdp: string; ice: string[]; ts: number; bootId?: string }
   | { t: 'ice'; from: string; to: string; cand: RTCIceCandidateInit; ts: number }
-  | { t: 'msg'; from: string; to: string; id: string; text: string; name: string; words: string; ts: number }
+  | { t: 'msg'; from: string; to: string; id: string; text: string; name: string; words: string; ts: number; replyTo?: ReplyQuote }
   | { t: 'msg-ack'; from: string; to: string; id: string; ts: number };
 
 interface DerivedRoom {

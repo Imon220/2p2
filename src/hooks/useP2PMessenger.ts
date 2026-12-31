@@ -12,6 +12,7 @@ import type {
   PeerPresence,
   PeerRouteProfile,
   RelayConfig,
+  ReplyQuote,
   TransportType,
   TurnConfig,
 } from '../types';
@@ -63,7 +64,7 @@ type DataPacket =
   | { type: 'hello'; fp: string; name: string; words: string; bootId?: string }
   | { type: 'ping'; ts: number }
   | { type: 'pong'; ts: number }
-  | { type: 'msg'; id: string; text: string; ts: number }
+  | { type: 'msg'; id: string; text: string; ts: number; replyTo?: ReplyQuote }
   | { type: 'ack'; id: string }
   | {
       type: 'file-start';
@@ -124,7 +125,9 @@ function getIceConfig(
   const iceServers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:global.stun.twilio.com:3478' },
     { urls: 'stun:stun.services.mozilla.com:3478' },
   ];
   const hasTurn = Boolean(turnConfig.enabled && turnConfig.urls.trim());
@@ -514,7 +517,7 @@ export function useP2PMessenger() {
               c.id === fp
                 ? {
                     ...c,
-                    displayName: name || c.displayName,
+                    displayName: c.nameLocked ? c.displayName : name || c.displayName,
                     safetyWords: words || c.safetyWords,
                     lastMessage: lastMsg ?? c.lastMessage,
                     lastTimestamp: ts ?? c.lastTimestamp,
@@ -721,7 +724,13 @@ export function useP2PMessenger() {
     if (pending.length === 0) return;
 
     pending.forEach((m) => {
-      const pkt: DataPacket = { type: 'msg', id: m.id, text: m.text, ts: m.timestamp };
+      const pkt: DataPacket = {
+        type: 'msg',
+        id: m.id,
+        text: m.text,
+        ts: m.timestamp,
+        replyTo: m.replyTo,
+      };
       try {
         dc.send(JSON.stringify(pkt));
       } catch {
@@ -902,6 +911,7 @@ export function useP2PMessenger() {
                 timestamp: packet.ts,
                 status: 'delivered',
                 kind: 'text',
+                replyTo: packet.replyTo,
               },
               true
             );
@@ -1677,6 +1687,7 @@ export function useP2PMessenger() {
               timestamp: signal.ts,
               status: 'delivered',
               kind: 'text',
+              replyTo: signal.replyTo,
             },
             true
           );
@@ -1819,7 +1830,7 @@ export function useP2PMessenger() {
 
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            const rawIce = await collectIceCandidates(pc, 900, true);
+            const rawIce = await collectIceCandidates(pc, 1400, true);
             const finalSdp = pc.localDescription?.sdp || offer.sdp || '';
             const ice = filterExtraCandidates(finalSdp, rawIce);
 
@@ -1866,7 +1877,7 @@ export function useP2PMessenger() {
             }
             const answer = await existingSession.pc.createAnswer();
             await existingSession.pc.setLocalDescription(answer);
-            const rawIce = await collectIceCandidates(existingSession.pc, 900, true);
+            const rawIce = await collectIceCandidates(existingSession.pc, 1400, true);
             const finalSdp = existingSession.pc.localDescription?.sdp || answer.sdp || '';
             const ice = filterExtraCandidates(finalSdp, rawIce);
             await nostrRef.current?.publish(relaySecret, {
@@ -2023,13 +2034,43 @@ export function useP2PMessenger() {
       publishHereForDisconnected();
     }, 7000);
 
+    const wakeAndHeal = () => {
+      if (!active) return;
+      if (client.getConnectedRelayCount() === 0) {
+        setRelayEpoch((n) => n + 1);
+        return;
+      }
+      // Fast-probe open DataChannels so sleeping zombie sockets are cleared right away
+      const now = Date.now();
+      sessionsRef.current.forEach((session, cid) => {
+        if (session.dc?.readyState === 'open' && now - (session.lastPongAt || 0) > 10000) {
+          const probeAt = Date.now();
+          try {
+            session.dc.send(JSON.stringify({ type: 'ping', ts: probeAt } satisfies DataPacket));
+            window.setTimeout(() => {
+              if (
+                sessionsRef.current.get(cid) === session &&
+                (session.lastPongAt || 0) < probeAt
+              ) {
+                closeDeadSession(cid, session);
+                publishHereForDisconnected();
+              }
+            }, 2200);
+          } catch {
+            closeDeadSession(cid, session);
+          }
+        }
+      });
+      publishHereForDisconnected();
+    };
+
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        publishHereForDisconnected();
+        wakeAndHeal();
       }
     };
     const onOnline = () => {
-      publishHereForDisconnected();
+      wakeAndHeal();
     };
     const onPageHide = () => {
       const me = identityRef.current;
@@ -2081,7 +2122,7 @@ export function useP2PMessenger() {
   }, []);
 
   const sendMessage = useCallback(
-    (contactId: string, text: string) => {
+    (contactId: string, text: string, replyTo?: ReplyQuote) => {
       const clean = text.trim();
       if (!clean) return false;
       const session = sessionsRef.current.get(contactId);
@@ -2096,11 +2137,18 @@ export function useP2PMessenger() {
         timestamp: ts,
         status: session?.dc?.readyState === 'open' ? 'sent' : 'sending',
         kind: 'text',
+        ...(replyTo ? { replyTo } : {}),
       };
       appendMessage(contactId, msg, false);
 
       if (session?.dc?.readyState === 'open') {
-        const pkt: DataPacket = { type: 'msg', id, text: clean, ts };
+        const pkt: DataPacket = {
+          type: 'msg',
+          id,
+          text: clean,
+          ts,
+          ...(replyTo ? { replyTo } : {}),
+        };
         session.dc.send(JSON.stringify(pkt));
         return true;
       }
@@ -2125,6 +2173,7 @@ export function useP2PMessenger() {
             name: me.displayName,
             words: me.safetyWords,
             ts,
+            ...(replyTo ? { replyTo } : {}),
           })
           .then((ok) => {
             if (!ok) return;
@@ -2357,12 +2406,21 @@ export function useP2PMessenger() {
   }, []);
 
   const updateDisplayName = useCallback((name: string) => {
-    const nextName = name.trim() || 'Мой телефон';
-    setIdentity((prev) => {
-      if (!prev) return prev;
-      const updated = { ...prev, displayName: nextName };
-      sessionsRef.current.forEach((session) => {
-        if (session.dc?.readyState === 'open') {
+    const nextName = name.trim().slice(0, 32) || 'Мой телефон';
+    const current = identityRef.current;
+    if (!current) return;
+    const updated: Identity = { ...current, displayName: nextName };
+    identityRef.current = updated;
+    try {
+      localStorage.setItem(STORAGE_IDENTITY, JSON.stringify(updated));
+    } catch {
+      // ignore
+    }
+    setIdentity(updated);
+
+    sessionsRef.current.forEach((session) => {
+      if (session.dc?.readyState === 'open') {
+        try {
           const hello: DataPacket = {
             type: 'hello',
             fp: updated.fingerprint,
@@ -2370,10 +2428,40 @@ export function useP2PMessenger() {
             words: updated.safetyWords,
           };
           session.dc.send(JSON.stringify(hello));
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    if (nostrRef.current && relayConfigRef.current.enabled && networkModeRef.current === 'internet') {
+      contactsRef.current.forEach((contact) => {
+        if (contact.relaySecret) {
+          try {
+            nostrRef.current?.publish(contact.relaySecret, {
+              t: 'here',
+              from: updated.fingerprint,
+              name: updated.displayName,
+              words: updated.safetyWords,
+              ts: Date.now(),
+              bootId: bootIdRef.current,
+            });
+          } catch {
+            // ignore
+          }
         }
       });
-      return updated;
-    });
+    }
+  }, []);
+
+  const renameContact = useCallback((contactId: string, name: string) => {
+    const nextName = name.trim().slice(0, 40);
+    if (!nextName) return;
+    setContacts((prev) =>
+      prev.map((c) =>
+        c.id === contactId ? { ...c, displayName: nextName, nameLocked: true } : c
+      )
+    );
   }, []);
 
   const regenerateKeyPair = useCallback(async () => {
@@ -2580,6 +2668,26 @@ export function useP2PMessenger() {
     setConnectionStatuses((prev) => ({ ...prev, [contactId]: 'disconnected' }));
   }, []);
 
+  const deleteMessage = useCallback((contactId: string, messageId: string) => {
+    setMessagesByContact((prev) => {
+      const current = prev[contactId] || [];
+      const next = current.filter((m) => m.id !== messageId);
+      const last = next[next.length - 1];
+      setContacts((prevContacts) =>
+        prevContacts.map((c) =>
+          c.id === contactId
+            ? {
+                ...c,
+                lastMessage: last ? last.text : undefined,
+                lastTimestamp: last ? last.timestamp : undefined,
+              }
+            : c
+        )
+      );
+      return { ...prev, [contactId]: next };
+    });
+  }, []);
+
   const deleteContact = useCallback(
     (contactId: string) => {
       disconnectContact(contactId);
@@ -2732,6 +2840,7 @@ export function useP2PMessenger() {
     reconnectRelays,
     resetHandshake,
     sendMessage,
+    deleteMessage,
     sendFileMessage,
     startCall,
     acceptIncomingCall,
@@ -2741,6 +2850,7 @@ export function useP2PMessenger() {
     switchCamera,
     markContactRead,
     updateDisplayName,
+    renameContact,
     regenerateKeyPair,
     disconnectContact,
     deleteContact,

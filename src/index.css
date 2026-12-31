@@ -27,7 +27,7 @@
 }
 
 .pt-safe {
-  padding-top: env(safe-area-inset-top);
+  padding-top: max(0.625rem, env(safe-area-inset-top));
 }
 
 .chat-wallpaper {

@@ -52,23 +52,65 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Configure Android permissions, Foreground Service, and version
+      - name: Decode release keystore (if configured)
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$GITHUB_WORKSPACE/android-release.jks"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=$GITHUB_WORKSPACE/android-release.jks" >> "$GITHUB_OUTPUT"
+            echo "Using persistent release keystore for seamless over-the-top updates."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "No keystore secrets found; building debug APK."
+          fi
+
+      - name: Configure Android permissions, Foreground Service, signing, and version
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_num }}
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: node scripts/setup-android-native.mjs
 
-      - name: Build debug APK
+      - name: Build APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+            ./gradlew assembleRelease --no-daemon --stacktrace
+          else
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          fi
 
       - name: Rename APK with version
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk "klyuch-v${{ steps.meta.outputs.version }}.apk"
+        run: |
+          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk "klyuch-v${{ steps.meta.outputs.version }}.apk"
+          else
+            cp android/app/build/outputs/apk/debug/app-debug.apk "klyuch-v${{ steps.meta.outputs.version }}.apk"
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v6
         with:
           name: klyuch-v${{ steps.meta.outputs.version }}-apk
           path: klyuch-v${{ steps.meta.outputs.version }}.apk
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: klyuch-v${{ steps.meta.outputs.version }}.apk
+          generate_release_notes: true

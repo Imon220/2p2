@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Copy, KeyRound, Moon, RefreshCw, Sun } from 'lucide-react';
 import type { Identity } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -21,6 +21,11 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   const [nameInput, setNameInput] = useState(identity.displayName);
   const [savedName, setSavedName] = useState(false);
   const [copiedFp, setCopiedFp] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  useEffect(() => {
+    setNameInput(identity.displayName);
+  }, [identity.displayName]);
 
   const handleSaveName = (e: React.FormEvent) => {
     e.preventDefault();
@@ -131,14 +136,36 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
         </p>
         <div className="flex flex-wrap items-center gap-3 pt-1">
           <PWAInstallButton />
-          <button
-            type="button"
-            onClick={onRegenerateKey}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
-          >
-            <RefreshCw className="h-4 w-4" />
-            <span>Сгенерировать новый ключ</span>
-          </button>
+          {!confirmReset ? (
+            <button
+              type="button"
+              onClick={() => setConfirmReset(true)}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <RefreshCw className="h-4 w-4" />
+              <span>Сгенерировать новый ключ</span>
+            </button>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onRegenerateKey();
+                  setConfirmReset(false);
+                }}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 whitespace-nowrap"
+              >
+                Подтвердить смену ключа
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmReset(false)}
+                className="inline-flex min-h-[44px] items-center rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                Отмена
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

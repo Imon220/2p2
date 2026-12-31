@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  Clock,
   Phone,
   QrCode,
   Send,
@@ -17,9 +18,11 @@ interface ChatViewProps {
   contact: Contact;
   messages: ChatMessage[];
   status: ConnectionStatus;
+  externalCallError?: string;
+  onDismissCallError?: () => void;
   onBack: () => void;
   onSendMessage: (text: string) => void;
-  onStartCall: (mode: 'audio' | 'video') => void;
+  onStartCall: (mode: 'audio' | 'video') => Promise<void> | void;
   onOpenConnect: () => void;
   onDeleteContact: () => void;
 }
@@ -28,6 +31,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   contact,
   messages,
   status,
+  externalCallError,
+  onDismissCallError,
   onBack,
   onSendMessage,
   onStartCall,
@@ -37,6 +42,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [draft, setDraft] = useState('');
   const [showKeyInfo, setShowKeyInfo] = useState(false);
   const [callError, setCallError] = useState('');
+  const [callStarting, setCallStarting] = useState(false);
   const listEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -51,13 +57,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const triggerCall = async (mode: 'audio' | 'video') => {
+    if (callStarting) return;
+    setCallStarting(true);
     setCallError('');
+    onDismissCallError?.();
     try {
       await onStartCall(mode);
     } catch (err) {
       setCallError(
         err instanceof Error ? err.message : 'Нет доступа к микрофону или камере.'
       );
+    } finally {
+      setCallStarting(false);
     }
   };
 
@@ -109,7 +120,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <button
             type="button"
             onClick={() => triggerCall('audio')}
-            disabled={!isConnected}
+            disabled={!isConnected || callStarting}
             aria-label="Аудиозвонок"
             title={isConnected ? 'Аудиозвонок' : 'Сначала установите P2P-связь'}
             className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-700 transition hover:bg-slate-100 disabled:opacity-35 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -119,7 +130,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <button
             type="button"
             onClick={() => triggerCall('video')}
-            disabled={!isConnected}
+            disabled={!isConnected || callStarting}
             aria-label="Видеозвонок"
             title={isConnected ? 'Видеозвонок' : 'Сначала установите P2P-связь'}
             className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-700 transition hover:bg-slate-100 disabled:opacity-35 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -146,9 +157,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       )}
 
-      {callError && (
-        <div className="shrink-0 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
-          {callError}
+      {(callError || externalCallError) && (
+        <div className="flex shrink-0 items-center justify-between gap-2 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
+          <span>{callError || externalCallError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setCallError('');
+              onDismissCallError?.();
+            }}
+            aria-label="Скрыть ошибку"
+            className="shrink-0 rounded-md p-1 hover:bg-rose-100 dark:hover:bg-rose-900/40"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -216,8 +238,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     {isMe &&
                       (m.status === 'delivered' ? (
                         <CheckCheck className="h-3.5 w-3.5" />
+                      ) : m.status === 'sent' ? (
+                        <Check className="h-3.5 w-3.5 opacity-85" />
                       ) : (
-                        <Check className="h-3.5 w-3.5 opacity-70" />
+                        <span title="В очереди — отправится при подключении">
+                          <Clock className="h-3 w-3 opacity-75" />
+                        </span>
                       ))}
                   </div>
                 </div>

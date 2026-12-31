@@ -95,24 +95,24 @@ export const ConnectView: React.FC<ConnectViewProps> = ({
         <button
           type="button"
           onClick={() => handleRoleSwitch('create')}
-          className={`min-h-[44px] rounded-xl px-3 py-2 text-xs sm:text-sm font-semibold transition whitespace-nowrap ${
+          className={`min-h-[44px] rounded-xl px-2.5 py-2 text-xs sm:text-sm font-semibold transition whitespace-nowrap truncate ${
             role === 'create'
               ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
               : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
           }`}
         >
-          1. Создать QR (Пригласить)
+          1. Создать QR
         </button>
         <button
           type="button"
           onClick={() => handleRoleSwitch('scan')}
-          className={`min-h-[44px] rounded-xl px-3 py-2 text-xs sm:text-sm font-semibold transition whitespace-nowrap ${
+          className={`min-h-[44px] rounded-xl px-2.5 py-2 text-xs sm:text-sm font-semibold transition whitespace-nowrap truncate ${
             role === 'scan'
               ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-white'
               : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
           }`}
         >
-          2. Сканировать QR (Ответить)
+          2. Сканировать QR
         </button>
       </div>
 

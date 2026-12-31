@@ -117,12 +117,21 @@ export function useP2PMessenger() {
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [lastConnectedContactId, setLastConnectedContactId] = useState<string | null>(null);
+  const [callError, setCallError] = useState<string>('');
 
   const sessionsRef = useRef<Map<string, PeerSession>>(new Map());
   const pendingOfferSessionRef = useRef<PeerSession | null>(null);
   const activeCallRef = useRef<ActiveCall | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const identityRef = useRef<Identity | null>(identity);
+  const messagesRef = useRef<Record<string, ChatMessage[]>>(messagesByContact);
+  const disconnectTimersRef = useRef<Map<string, number>>(new Map());
+  const handshakeTimerRef = useRef<number | null>(null);
+  const switchingCameraRef = useRef(false);
+
+  useEffect(() => {
+    messagesRef.current = messagesByContact;
+  }, [messagesByContact]);
 
   useEffect(() => {
     activeCallRef.current = activeCall;
@@ -216,6 +225,21 @@ export function useP2PMessenger() {
     []
   );
 
+  const clearHandshakeTimer = useCallback(() => {
+    if (handshakeTimerRef.current !== null) {
+      window.clearTimeout(handshakeTimerRef.current);
+      handshakeTimerRef.current = null;
+    }
+  }, []);
+
+  const clearDisconnectTimer = useCallback((contactId: string) => {
+    const timer = disconnectTimersRef.current.get(contactId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      disconnectTimersRef.current.delete(contactId);
+    }
+  }, []);
+
   const cleanupCallMedia = useCallback((contactId?: string) => {
     stopRingtone();
     if (localStreamRef.current) {
@@ -276,6 +300,31 @@ export function useP2PMessenger() {
     [appendMessage, cleanupCallMedia]
   );
 
+  const flushPendingMessages = useCallback((contactId: string, dc: RTCDataChannel) => {
+    if (dc.readyState !== 'open') return;
+    const list = messagesRef.current[contactId] || [];
+    const pending = list.filter((m) => m.sender === 'me' && m.kind !== 'call-log' && m.status === 'sending');
+    if (pending.length === 0) return;
+
+    pending.forEach((m) => {
+      const pkt: DataPacket = { type: 'msg', id: m.id, text: m.text, ts: m.timestamp };
+      try {
+        dc.send(JSON.stringify(pkt));
+      } catch {
+        // ignore send errors
+      }
+    });
+
+    const pendingIds = new Set(pending.map((m) => m.id));
+    setMessagesByContact((prev) => {
+      const current = prev[contactId] || [];
+      return {
+        ...prev,
+        [contactId]: current.map((m) => (pendingIds.has(m.id) ? { ...m, status: 'sent' } : m)),
+      };
+    });
+  }, []);
+
   const wireDataChannel = useCallback(
     (session: PeerSession, dc: RTCDataChannel, knownContactId?: string) => {
       session.dc = dc;
@@ -284,6 +333,7 @@ export function useP2PMessenger() {
       }
 
       dc.onopen = () => {
+        clearHandshakeTimer();
         const me = identityRef.current;
         if (me) {
           const hello: DataPacket = {
@@ -295,15 +345,18 @@ export function useP2PMessenger() {
           dc.send(JSON.stringify(hello));
         }
         if (session.contactId) {
+          clearDisconnectTimer(session.contactId);
           sessionsRef.current.set(session.contactId, session);
           setConnectionStatuses((prev) => ({ ...prev, [session.contactId!]: 'connected' }));
           setLastConnectedContactId(session.contactId);
+          flushPendingMessages(session.contactId, dc);
         }
         setHandshakeStage('idle');
       };
 
       dc.onclose = () => {
         if (session.contactId) {
+          clearDisconnectTimer(session.contactId);
           setConnectionStatuses((prev) => ({ ...prev, [session.contactId!]: 'disconnected' }));
           if (activeCallRef.current?.contactId === session.contactId) {
             finishCallLocally('ended');
@@ -316,6 +369,8 @@ export function useP2PMessenger() {
           const packet = JSON.parse(event.data as string) as DataPacket;
 
           if (packet.type === 'hello') {
+            clearHandshakeTimer();
+            clearDisconnectTimer(packet.fp);
             session.contactId = packet.fp;
             sessionsRef.current.set(packet.fp, session);
             if (pendingOfferSessionRef.current === session) {
@@ -325,6 +380,7 @@ export function useP2PMessenger() {
             setConnectionStatuses((prev) => ({ ...prev, [packet.fp]: 'connected' }));
             setLastConnectedContactId(packet.fp);
             setHandshakeStage('idle');
+            flushPendingMessages(packet.fp, dc);
             return;
           }
 
@@ -392,7 +448,9 @@ export function useP2PMessenger() {
             const cur = activeCallRef.current;
             if (cur && cur.callId === packet.callId) {
               stopRingtone();
-              await session.pc.setRemoteDescription({ type: 'answer', sdp: packet.sdp });
+              if (session.pc.signalingState === 'have-local-offer') {
+                await session.pc.setRemoteDescription({ type: 'answer', sdp: packet.sdp });
+              }
               setActiveCall((prev) =>
                 prev && prev.callId === packet.callId
                   ? { ...prev, status: 'active', startedAt: Date.now() }
@@ -413,7 +471,7 @@ export function useP2PMessenger() {
         }
       };
     },
-    [appendMessage, finishCallLocally, upsertContact]
+    [appendMessage, clearDisconnectTimer, clearHandshakeTimer, finishCallLocally, flushPendingMessages, upsertContact]
   );
 
   const wirePeerConnection = useCallback(
@@ -433,23 +491,47 @@ export function useP2PMessenger() {
       };
 
       pc.ontrack = (ev) => {
-        const stream = ev.streams?.[0] || session.remoteStream;
-        if (!ev.streams?.[0]) {
-          session.remoteStream.addTrack(ev.track);
-        } else {
-          session.remoteStream = stream;
-        }
-        setRemoteStream(new MediaStream(session.remoteStream.getTracks()));
+        const incomingTrack = ev.track;
+        const aliveExisting = session.remoteStream
+          .getTracks()
+          .filter((t) => t.readyState !== 'ended' && t.id !== incomingTrack.id);
+        const nextStream = new MediaStream([...aliveExisting, incomingTrack]);
+        session.remoteStream = nextStream;
+
+        const syncStream = () => {
+          const live = session.remoteStream.getTracks().filter((t) => t.readyState !== 'ended');
+          setRemoteStream(live.length > 0 ? new MediaStream(live) : null);
+        };
+
+        incomingTrack.onended = syncStream;
+        incomingTrack.onunmute = syncStream;
+        setRemoteStream(new MediaStream(nextStream.getTracks()));
       };
 
       pc.onconnectionstatechange = () => {
         const cid = session.contactId;
         if (!cid) return;
         if (pc.connectionState === 'connected') {
+          clearDisconnectTimer(cid);
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'connected' }));
         } else if (pc.connectionState === 'connecting') {
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'connecting' }));
-        } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        } else if (pc.connectionState === 'disconnected') {
+          // Allow a brief grace period for mobile Wi-Fi/LTE handoff before ending call
+          if (!disconnectTimersRef.current.has(cid)) {
+            const timer = window.setTimeout(() => {
+              disconnectTimersRef.current.delete(cid);
+              if (pc.connectionState !== 'connected') {
+                setConnectionStatuses((prev) => ({ ...prev, [cid]: 'disconnected' }));
+                if (activeCallRef.current?.contactId === cid) {
+                  finishCallLocally('ended');
+                }
+              }
+            }, 6000);
+            disconnectTimersRef.current.set(cid, timer);
+          }
+        } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          clearDisconnectTimer(cid);
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'disconnected' }));
           if (activeCallRef.current?.contactId === cid) {
             finishCallLocally('ended');
@@ -459,7 +541,7 @@ export function useP2PMessenger() {
 
       return session;
     },
-    [finishCallLocally]
+    [clearDisconnectTimer, finishCallLocally]
   );
 
   const createOfferQR = useCallback(async () => {
@@ -587,15 +669,28 @@ export function useP2PMessenger() {
         for (const cand of answerData.ice) {
           await session.pc.addIceCandidate({ candidate: cand, sdpMid: '0', sdpMLineIndex: 0 }).catch(() => {});
         }
+
+        clearHandshakeTimer();
+        handshakeTimerRef.current = window.setTimeout(() => {
+          handshakeTimerRef.current = null;
+          if (session.dc?.readyState !== 'open') {
+            setHandshakeStage('offer-ready');
+            setHandshakeError(
+              'Не удалось установить прямое соединение за 15 секунд (возможен строгий NAT оператора). Попробуйте одну Wi-Fi сеть или создайте новый QR.'
+            );
+          }
+        }, 15000);
       } catch (err) {
+        clearHandshakeTimer();
         setHandshakeStage('offer-ready');
         setHandshakeError(err instanceof Error ? err.message : 'Не удалось применить ответный ключ.');
       }
     },
-    [upsertContact]
+    [clearHandshakeTimer, upsertContact]
   );
 
   const resetHandshake = useCallback(() => {
+    clearHandshakeTimer();
     if (pendingOfferSessionRef.current) {
       pendingOfferSessionRef.current.pc.close();
       pendingOfferSessionRef.current = null;
@@ -604,7 +699,7 @@ export function useP2PMessenger() {
     setAnswerToken('');
     setHandshakeError('');
     setHandshakeStage('idle');
-  }, []);
+  }, [clearHandshakeTimer]);
 
   const sendMessage = useCallback(
     (contactId: string, text: string) => {
@@ -637,13 +732,22 @@ export function useP2PMessenger() {
 
   const startCall = useCallback(
     async (contactId: string, mode: 'audio' | 'video') => {
+      setCallError('');
       const session = sessionsRef.current.get(contactId);
       if (!session || session.dc?.readyState !== 'open') {
         throw new Error('Собеседник не подключён. Сначала установите прямое P2P-соединение.');
       }
 
+      if (session.pc.signalingState !== 'stable') {
+        await session.pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
         video: mode === 'video' ? { facingMode: 'user' } : false,
       });
 
@@ -666,6 +770,7 @@ export function useP2PMessenger() {
         status: 'ringing',
         isMuted: false,
         isCameraOff: mode !== 'video',
+        cameraFacing: 'user',
       });
 
       const pkt: DataPacket = {
@@ -680,6 +785,7 @@ export function useP2PMessenger() {
   );
 
   const acceptIncomingCall = useCallback(async () => {
+    setCallError('');
     const cur = activeCallRef.current;
     if (!cur || cur.direction !== 'incoming') return;
     const session = sessionsRef.current.get(cur.contactId);
@@ -691,9 +797,19 @@ export function useP2PMessenger() {
     stopRingtone();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
         video: cur.mode === 'video' ? { facingMode: 'user' } : false,
       });
+
+      // Guard if caller cancelled while user was responding to permission prompt
+      if (!activeCallRef.current || activeCallRef.current.callId !== cur.callId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
 
       localStreamRef.current = stream;
       setLocalStream(stream);
@@ -716,9 +832,14 @@ export function useP2PMessenger() {
       session.dc.send(JSON.stringify(pkt));
 
       setActiveCall((prev) =>
-        prev ? { ...prev, status: 'active', startedAt: Date.now() } : null
+        prev ? { ...prev, status: 'active', startedAt: Date.now(), cameraFacing: 'user' } : null
       );
     } catch {
+      setCallError('Нет доступа к микрофону или камере для ответа на звонок.');
+      const sess = sessionsRef.current.get(cur.contactId);
+      if (sess?.dc?.readyState === 'open') {
+        sess.dc.send(JSON.stringify({ type: 'call-end', callId: cur.callId, reason: 'declined' } satisfies DataPacket));
+      }
       finishCallLocally('declined');
     }
   }, [finishCallLocally]);
@@ -761,6 +882,54 @@ export function useP2PMessenger() {
     });
   }, []);
 
+  const switchCamera = useCallback(async () => {
+    const cur = activeCallRef.current;
+    const oldStream = localStreamRef.current;
+    if (!cur || cur.mode !== 'video' || !oldStream || switchingCameraRef.current) return;
+
+    switchingCameraRef.current = true;
+    const nextFacing: 'user' | 'environment' = cur.cameraFacing === 'environment' ? 'user' : 'environment';
+
+    try {
+      const newVideoStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { exact: nextFacing } },
+        audio: false,
+      }).catch(() =>
+        navigator.mediaDevices.getUserMedia({
+          video: { facingMode: nextFacing },
+          audio: false,
+        })
+      );
+
+      const newTrack = newVideoStream.getVideoTracks()[0];
+      if (!newTrack) return;
+
+      newTrack.enabled = !cur.isCameraOff;
+      const oldTrack = oldStream.getVideoTracks()[0];
+
+      const session = sessionsRef.current.get(cur.contactId);
+      const videoSender = session?.pc.getSenders().find((s) => s.track?.kind === 'video');
+      if (videoSender) {
+        await videoSender.replaceTrack(newTrack);
+      }
+
+      if (oldTrack) {
+        oldStream.removeTrack(oldTrack);
+        oldTrack.stop();
+      }
+      oldStream.addTrack(newTrack);
+
+      const refreshed = new MediaStream(oldStream.getTracks());
+      localStreamRef.current = refreshed;
+      setLocalStream(refreshed);
+      setActiveCall((prev) => (prev ? { ...prev, cameraFacing: nextFacing } : null));
+    } catch {
+      // Device may have only one camera
+    } finally {
+      switchingCameraRef.current = false;
+    }
+  }, []);
+
   const markContactRead = useCallback((contactId: string) => {
     setContacts((prev) =>
       prev.map((c) => (c.id === contactId && c.unreadCount > 0 ? { ...c, unreadCount: 0 } : c))
@@ -768,7 +937,23 @@ export function useP2PMessenger() {
   }, []);
 
   const updateDisplayName = useCallback((name: string) => {
-    setIdentity((prev) => (prev ? { ...prev, displayName: name.trim() || 'Мой телефон' } : prev));
+    const nextName = name.trim() || 'Мой телефон';
+    setIdentity((prev) => {
+      if (!prev) return prev;
+      const updated = { ...prev, displayName: nextName };
+      sessionsRef.current.forEach((session) => {
+        if (session.dc?.readyState === 'open') {
+          const hello: DataPacket = {
+            type: 'hello',
+            fp: updated.fingerprint,
+            name: updated.displayName,
+            words: updated.safetyWords,
+          };
+          session.dc.send(JSON.stringify(hello));
+        }
+      });
+      return updated;
+    });
   }, []);
 
   const regenerateKeyPair = useCallback(async () => {
@@ -811,6 +996,8 @@ export function useP2PMessenger() {
     answerToken,
     handshakeError,
     activeCall,
+    callError,
+    setCallError,
     localStream,
     remoteStream,
     lastConnectedContactId,
@@ -825,6 +1012,7 @@ export function useP2PMessenger() {
     endOrDeclineCall,
     toggleMute,
     toggleCamera,
+    switchCamera,
     markContactRead,
     updateDisplayName,
     regenerateKeyPair,

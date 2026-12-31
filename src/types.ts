@@ -51,6 +51,7 @@ export interface ActiveCall {
   startedAt?: number;
   isMuted: boolean;
   isCameraOff: boolean;
+  cameraFacing?: 'user' | 'environment';
 }
 
 export interface HandshakePayload {

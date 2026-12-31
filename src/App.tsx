@@ -29,6 +29,8 @@ export default function App() {
     answerToken,
     handshakeError,
     activeCall,
+    callError,
+    setCallError,
     localStream,
     remoteStream,
     lastConnectedContactId,
@@ -43,6 +45,7 @@ export default function App() {
     endOrDeclineCall,
     toggleMute,
     toggleCamera,
+    switchCamera,
     markContactRead,
     updateDisplayName,
     regenerateKeyPair,
@@ -291,6 +294,8 @@ export default function App() {
               contact={selectedContact}
               messages={messagesByContact[selectedContact.id] || []}
               status={connectionStatuses[selectedContact.id] || 'disconnected'}
+              externalCallError={callError}
+              onDismissCallError={() => setCallError('')}
               onBack={() => setSelectedContactId(null)}
               onSendMessage={(text) => sendMessage(selectedContact.id, text)}
               onStartCall={(mode) => startCall(selectedContact.id, mode)}
@@ -398,6 +403,7 @@ export default function App() {
           onEndOrDecline={endOrDeclineCall}
           onToggleMute={toggleMute}
           onToggleCamera={toggleCamera}
+          onSwitchCamera={switchCamera}
         />
       )}
     </div>

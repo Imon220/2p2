@@ -8,27 +8,73 @@ import type {
   HandshakeStage,
   Identity,
   NetworkMode,
+  TurnConfig,
 } from '../types';
 import {
   decodeHandshakePayload,
   encodeHandshakePayload,
   generateIdentity,
 } from '../utils/cryptoIdentity';
+import {
+  CHUNK_SIZE_BYTES,
+  MAX_FILE_SIZE_BYTES,
+  arrayBufferToBase64,
+  base64ToUint8Array,
+  blobToDataUrl,
+  compressImageIfNeeded,
+} from '../utils/mediaTransfer';
 import { playMessageChime, startRingtone, stopRingtone } from '../utils/ringtone';
 
 const STORAGE_IDENTITY = 'klyuch_identity_v1';
 const STORAGE_CONTACTS = 'klyuch_contacts_v1';
 const STORAGE_MESSAGES = 'klyuch_messages_v1';
 const STORAGE_NET_MODE = 'klyuch_network_mode_v1';
+const STORAGE_TURN = 'klyuch_turn_v1';
+
+const DEFAULT_TURN_CONFIG: TurnConfig = {
+  enabled: false,
+  urls: '',
+  username: '',
+  credential: '',
+};
 
 type DataPacket =
   | { type: 'hello'; fp: string; name: string; words: string }
+  | { type: 'ping'; ts: number }
+  | { type: 'pong'; ts: number }
   | { type: 'msg'; id: string; text: string; ts: number }
   | { type: 'ack'; id: string }
+  | {
+      type: 'file-start';
+      id: string;
+      kind: 'image' | 'file' | 'audio';
+      name: string;
+      mime: string;
+      size: number;
+      totalChunks: number;
+      ts: number;
+      durationSec?: number;
+    }
+  | { type: 'file-chunk'; id: string; index: number; data: string }
+  | { type: 'file-end'; id: string }
   | { type: 'call-offer'; callId: string; sdp: string; mode: 'audio' | 'video' }
   | { type: 'call-answer'; callId: string; sdp: string }
   | { type: 'call-end'; callId: string; reason?: 'declined' | 'ended' }
   | { type: 'ice'; candidate: RTCIceCandidateInit };
+
+interface IncomingTransfer {
+  contactId: string;
+  id: string;
+  kind: 'image' | 'file' | 'audio';
+  name: string;
+  mime: string;
+  size: number;
+  totalChunks: number;
+  receivedChunks: number;
+  chunks: Array<string | undefined>;
+  ts: number;
+  durationSec?: number;
+}
 
 interface PeerSession {
   pc: RTCPeerConnection;
@@ -36,18 +82,47 @@ interface PeerSession {
   remoteStream: MediaStream;
   pendingOfferSdp?: string;
   contactId?: string;
+  pingTimer?: number;
+  lastPongAt?: number;
 }
 
-function getIceConfig(mode: NetworkMode): RTCConfiguration {
+function getIceConfig(mode: NetworkMode, turnConfig: TurnConfig): RTCConfiguration {
   if (mode === 'local-only') {
     return { iceServers: [] };
   }
-  return {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-    ],
-  };
+  const iceServers: RTCIceServer[] = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ];
+  if (turnConfig.enabled && turnConfig.urls.trim()) {
+    const parsedUrls = turnConfig.urls
+      .split(/[\n,]+/)
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (parsedUrls.length > 0) {
+      const turnEntry: RTCIceServer = { urls: parsedUrls };
+      if (turnConfig.username.trim()) turnEntry.username = turnConfig.username.trim();
+      if (turnConfig.credential.trim()) turnEntry.credential = turnConfig.credential.trim();
+      iceServers.push(turnEntry);
+    }
+  }
+  return { iceServers };
+}
+
+function filterExtraCandidates(sdp: string, candidates: string[]): string[] {
+  const seen = new Set<string>();
+  const extra: string[] = [];
+  for (const raw of candidates) {
+    const cleaned = raw.trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    // Skip candidates already embedded inside SDP to keep QR codes compact and easier to scan
+    const core = cleaned.replace(/^candidate:/, '');
+    if (!sdp.includes(core)) {
+      extra.push(cleaned);
+    }
+  }
+  return extra;
 }
 
 function collectIceCandidates(pc: RTCPeerConnection, timeoutMs = 2200): Promise<string[]> {
@@ -108,6 +183,9 @@ export function useP2PMessenger() {
   const [networkMode, setNetworkMode] = useState<NetworkMode>(() =>
     loadJson<NetworkMode>(STORAGE_NET_MODE, 'internet')
   );
+  const [turnConfig, setTurnConfig] = useState<TurnConfig>(() =>
+    loadJson<TurnConfig>(STORAGE_TURN, DEFAULT_TURN_CONFIG)
+  );
   const [connectionStatuses, setConnectionStatuses] = useState<Record<string, ConnectionStatus>>({});
   const [handshakeStage, setHandshakeStage] = useState<HandshakeStage>('idle');
   const [offerToken, setOfferToken] = useState<string>('');
@@ -128,6 +206,7 @@ export function useP2PMessenger() {
   const disconnectTimersRef = useRef<Map<string, number>>(new Map());
   const handshakeTimerRef = useRef<number | null>(null);
   const switchingCameraRef = useRef(false);
+  const incomingTransfersRef = useRef<Map<string, IncomingTransfer>>(new Map());
 
   useEffect(() => {
     messagesRef.current = messagesByContact;
@@ -145,24 +224,63 @@ export function useP2PMessenger() {
     if (!identity) {
       generateIdentity('Мой телефон').then((created) => {
         setIdentity(created);
-        localStorage.setItem(STORAGE_IDENTITY, JSON.stringify(created));
+        try {
+          localStorage.setItem(STORAGE_IDENTITY, JSON.stringify(created));
+        } catch {
+          // ignore
+        }
       });
     } else {
-      localStorage.setItem(STORAGE_IDENTITY, JSON.stringify(identity));
+      try {
+        localStorage.setItem(STORAGE_IDENTITY, JSON.stringify(identity));
+      } catch {
+        // ignore
+      }
     }
   }, [identity]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_CONTACTS, JSON.stringify(contacts));
+    try {
+      localStorage.setItem(STORAGE_CONTACTS, JSON.stringify(contacts));
+    } catch {
+      // ignore
+    }
   }, [contacts]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_MESSAGES, JSON.stringify(messagesByContact));
+    // Strip large media data URLs before persisting to avoid localStorage 5MB quota overflow
+    try {
+      const sanitized: Record<string, ChatMessage[]> = {};
+      for (const [cid, list] of Object.entries(messagesByContact)) {
+        sanitized[cid] = list.slice(-200).map((m) => {
+          if (m.mediaDataUrl && m.mediaDataUrl.length > 180_000) {
+            const { mediaDataUrl: _drop, ...rest } = m;
+            return { ...rest, transferProgress: undefined };
+          }
+          return { ...m, transferProgress: undefined };
+        });
+      }
+      localStorage.setItem(STORAGE_MESSAGES, JSON.stringify(sanitized));
+    } catch {
+      // Ignore quota errors gracefully
+    }
   }, [messagesByContact]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_NET_MODE, JSON.stringify(networkMode));
+    try {
+      localStorage.setItem(STORAGE_NET_MODE, JSON.stringify(networkMode));
+    } catch {
+      // ignore
+    }
   }, [networkMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_TURN, JSON.stringify(turnConfig));
+    } catch {
+      // ignore
+    }
+  }, [turnConfig]);
 
   const upsertContact = useCallback(
     (fp: string, name: string, words: string, lastMsg?: string, ts?: number, incrementUnread = false) => {
@@ -332,8 +450,40 @@ export function useP2PMessenger() {
         session.contactId = knownContactId;
       }
 
+      const stopKeepalive = () => {
+        if (session.pingTimer !== undefined) {
+          window.clearInterval(session.pingTimer);
+          session.pingTimer = undefined;
+        }
+      };
+
+      const startKeepalive = () => {
+        stopKeepalive();
+        session.lastPongAt = Date.now();
+        session.pingTimer = window.setInterval(() => {
+          if (dc.readyState !== 'open') {
+            stopKeepalive();
+            return;
+          }
+          // Detect dead/sleeping peer tab promptly after ~45s of silence
+          if (session.lastPongAt && Date.now() - session.lastPongAt > 45000) {
+            stopKeepalive();
+            if (session.contactId) {
+              setConnectionStatuses((prev) => ({ ...prev, [session.contactId!]: 'disconnected' }));
+            }
+            return;
+          }
+          try {
+            dc.send(JSON.stringify({ type: 'ping', ts: Date.now() } satisfies DataPacket));
+          } catch {
+            stopKeepalive();
+          }
+        }, 15000);
+      };
+
       dc.onopen = () => {
         clearHandshakeTimer();
+        startKeepalive();
         const me = identityRef.current;
         if (me) {
           const hello: DataPacket = {
@@ -355,6 +505,7 @@ export function useP2PMessenger() {
       };
 
       dc.onclose = () => {
+        stopKeepalive();
         if (session.contactId) {
           clearDisconnectTimer(session.contactId);
           setConnectionStatuses((prev) => ({ ...prev, [session.contactId!]: 'disconnected' }));
@@ -368,9 +519,22 @@ export function useP2PMessenger() {
         try {
           const packet = JSON.parse(event.data as string) as DataPacket;
 
+          if (packet.type === 'ping') {
+            if (dc.readyState === 'open') {
+              dc.send(JSON.stringify({ type: 'pong', ts: packet.ts } satisfies DataPacket));
+            }
+            return;
+          }
+
+          if (packet.type === 'pong') {
+            session.lastPongAt = Date.now();
+            return;
+          }
+
           if (packet.type === 'hello') {
             clearHandshakeTimer();
             clearDisconnectTimer(packet.fp);
+            session.lastPongAt = Date.now();
             session.contactId = packet.fp;
             sessionsRef.current.set(packet.fp, session);
             if (pendingOfferSessionRef.current === session) {
@@ -409,12 +573,112 @@ export function useP2PMessenger() {
             return;
           }
 
+          if (packet.type === 'file-start') {
+            const transfer: IncomingTransfer = {
+              contactId: cid,
+              id: packet.id,
+              kind: packet.kind,
+              name: packet.name,
+              mime: packet.mime,
+              size: packet.size,
+              totalChunks: Math.max(1, packet.totalChunks),
+              receivedChunks: 0,
+              chunks: new Array(Math.max(1, packet.totalChunks)),
+              ts: packet.ts,
+              durationSec: packet.durationSec,
+            };
+            incomingTransfersRef.current.set(packet.id, transfer);
+
+            const label =
+              packet.kind === 'image'
+                ? 'Фото'
+                : packet.kind === 'audio'
+                  ? 'Голосовое сообщение'
+                  : packet.name;
+
+            appendMessage(
+              cid,
+              {
+                id: packet.id,
+                contactId: cid,
+                sender: 'peer',
+                text: label,
+                timestamp: packet.ts,
+                status: 'sending',
+                kind: packet.kind,
+                mediaName: packet.name,
+                mediaMime: packet.mime,
+                mediaSize: packet.size,
+                callDurationSec: packet.durationSec,
+                transferProgress: 0,
+              },
+              true
+            );
+            return;
+          }
+
+          if (packet.type === 'file-chunk') {
+            const transfer = incomingTransfersRef.current.get(packet.id);
+            if (!transfer) return;
+            if (transfer.chunks[packet.index] === undefined) {
+              transfer.chunks[packet.index] = packet.data;
+              transfer.receivedChunks += 1;
+            }
+            const pct = Math.min(99, Math.round((transfer.receivedChunks / transfer.totalChunks) * 100));
+            if (transfer.receivedChunks === 1 || pct % 10 === 0 || transfer.receivedChunks === transfer.totalChunks) {
+              setMessagesByContact((prev) => {
+                const list = prev[cid] || [];
+                return {
+                  ...prev,
+                  [cid]: list.map((m) => (m.id === packet.id ? { ...m, transferProgress: pct } : m)),
+                };
+              });
+            }
+            return;
+          }
+
+          if (packet.type === 'file-end') {
+            const transfer = incomingTransfersRef.current.get(packet.id);
+            if (!transfer) return;
+            incomingTransfersRef.current.delete(packet.id);
+
+            const parts: BlobPart[] = [];
+            for (let i = 0; i < transfer.totalChunks; i++) {
+              const b64 = transfer.chunks[i];
+              if (!b64) continue;
+              const arr = base64ToUint8Array(b64);
+              parts.push(arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength) as ArrayBuffer);
+            }
+            const blob = new Blob(parts, { type: transfer.mime });
+            const dataUrl = await blobToDataUrl(blob);
+
+            playMessageChime();
+            setMessagesByContact((prev) => {
+              const list = prev[cid] || [];
+              return {
+                ...prev,
+                [cid]: list.map((m) =>
+                  m.id === packet.id
+                    ? { ...m, mediaDataUrl: dataUrl, status: 'delivered', transferProgress: 100 }
+                    : m
+                ),
+              };
+            });
+
+            if (dc.readyState === 'open') {
+              dc.send(JSON.stringify({ type: 'ack', id: packet.id } satisfies DataPacket));
+            }
+            return;
+          }
+
           if (packet.type === 'ack') {
             setMessagesByContact((prev) => {
               const list = prev[cid] || [];
               return {
                 ...prev,
-                [cid]: list.map((m) => (m.id === packet.id ? { ...m, status: 'delivered' } : m)),
+                [cid]: list.map((m) =>
+                  m.id === packet.id ? { ...m, status: 'delivered', transferProgress: 100 } : m
+                ),
               };
             });
             return;
@@ -558,7 +822,7 @@ export function useP2PMessenger() {
         pendingOfferSessionRef.current = null;
       }
 
-      const pc = new RTCPeerConnection(getIceConfig(networkMode));
+      const pc = new RTCPeerConnection(getIceConfig(networkMode, turnConfig));
       const session = wirePeerConnection(pc);
       pendingOfferSessionRef.current = session;
 
@@ -567,7 +831,9 @@ export function useP2PMessenger() {
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      const ice = await collectIceCandidates(pc);
+      const rawIce = await collectIceCandidates(pc);
+      const finalSdp = pc.localDescription?.sdp || offer.sdp || '';
+      const ice = filterExtraCandidates(finalSdp, rawIce);
 
       const payload: HandshakePayload = {
         v: 1,
@@ -575,7 +841,7 @@ export function useP2PMessenger() {
         name: me.displayName,
         fp: me.fingerprint,
         words: me.safetyWords,
-        sdp: pc.localDescription?.sdp || offer.sdp || '',
+        sdp: finalSdp,
         ice,
       };
       const encoded = await encodeHandshakePayload(payload);
@@ -585,7 +851,7 @@ export function useP2PMessenger() {
       setHandshakeStage('idle');
       setHandshakeError(err instanceof Error ? err.message : 'Не удалось создать QR-ключ.');
     }
-  }, [networkMode, wireDataChannel, wirePeerConnection]);
+  }, [networkMode, turnConfig, wireDataChannel, wirePeerConnection]);
 
   const acceptOfferCreateAnswer = useCallback(
     async (rawOfferToken: string) => {
@@ -606,7 +872,7 @@ export function useP2PMessenger() {
           existing.pc.close();
         }
 
-        const pc = new RTCPeerConnection(getIceConfig(networkMode));
+        const pc = new RTCPeerConnection(getIceConfig(networkMode, turnConfig));
         const session = wirePeerConnection(pc, offerData.fp);
         sessionsRef.current.set(offerData.fp, session);
         upsertContact(offerData.fp, offerData.name, offerData.words);
@@ -623,7 +889,9 @@ export function useP2PMessenger() {
 
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        const ice = await collectIceCandidates(pc);
+        const rawIce = await collectIceCandidates(pc);
+        const finalSdp = pc.localDescription?.sdp || answer.sdp || '';
+        const ice = filterExtraCandidates(finalSdp, rawIce);
 
         const payload: HandshakePayload = {
           v: 1,
@@ -631,7 +899,7 @@ export function useP2PMessenger() {
           name: me.displayName,
           fp: me.fingerprint,
           words: me.safetyWords,
-          sdp: pc.localDescription?.sdp || answer.sdp || '',
+          sdp: finalSdp,
           ice,
         };
         const encoded = await encodeHandshakePayload(payload);
@@ -642,7 +910,7 @@ export function useP2PMessenger() {
         setHandshakeError(err instanceof Error ? err.message : 'Ошибка чтения QR-кода.');
       }
     },
-    [networkMode, upsertContact, wireDataChannel, wirePeerConnection]
+    [networkMode, turnConfig, upsertContact, wireDataChannel, wirePeerConnection]
   );
 
   const completeWithAnswer = useCallback(
@@ -962,9 +1230,139 @@ export function useP2PMessenger() {
     setIdentity(fresh);
   }, []);
 
+  const sendFileMessage = useCallback(
+    async (
+      contactId: string,
+      file: File,
+      kindOverride?: 'image' | 'file' | 'audio',
+      durationSec?: number
+    ) => {
+      const session = sessionsRef.current.get(contactId);
+      const dc = session?.dc;
+      if (!dc || dc.readyState !== 'open') {
+        throw new Error('Для отправки фото, файлов и голосовых нужно активное P2P-соединение.');
+      }
+
+      const kind: 'image' | 'file' | 'audio' =
+        kindOverride || (file.type.startsWith('image/') ? 'image' : file.type.startsWith('audio/') ? 'audio' : 'file');
+
+      const prepared =
+        kind === 'image'
+          ? await compressImageIfNeeded(file)
+          : { blob: file, name: file.name || 'file', mime: file.type || 'application/octet-stream' };
+
+      if (prepared.blob.size > MAX_FILE_SIZE_BYTES) {
+        throw new Error('Файл больше 15 МБ — уменьшите размер для прямой передачи.');
+      }
+
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const ts = Date.now();
+      const buffer = await prepared.blob.arrayBuffer();
+      const totalChunks = Math.max(1, Math.ceil(buffer.byteLength / CHUNK_SIZE_BYTES));
+      const dataUrl = await blobToDataUrl(prepared.blob);
+
+      const label =
+        kind === 'image' ? 'Фото' : kind === 'audio' ? 'Голосовое сообщение' : prepared.name;
+
+      appendMessage(
+        contactId,
+        {
+          id,
+          contactId,
+          sender: 'me',
+          text: label,
+          timestamp: ts,
+          status: 'sending',
+          kind,
+          mediaName: prepared.name,
+          mediaMime: prepared.mime,
+          mediaSize: buffer.byteLength,
+          mediaDataUrl: dataUrl,
+          callDurationSec: durationSec,
+          transferProgress: 0,
+        },
+        false
+      );
+
+      dc.send(
+        JSON.stringify({
+          type: 'file-start',
+          id,
+          kind,
+          name: prepared.name,
+          mime: prepared.mime,
+          size: buffer.byteLength,
+          totalChunks,
+          ts,
+          durationSec,
+        } satisfies DataPacket)
+      );
+
+      for (let i = 0; i < totalChunks; i++) {
+        if (dc.readyState !== 'open') {
+          throw new Error('Соединение прервалось во время передачи файла.');
+        }
+
+        // Wait if SCTP send buffer exceeds 512 KB to avoid dropping packets on mobile networks
+        if (dc.bufferedAmount > 512 * 1024) {
+          await new Promise<void>((resolve) => {
+            const check = () => {
+              if (dc.readyState !== 'open' || dc.bufferedAmount <= 128 * 1024) {
+                resolve();
+              } else {
+                window.setTimeout(check, 25);
+              }
+            };
+            check();
+          });
+        }
+
+        const slice = buffer.slice(i * CHUNK_SIZE_BYTES, (i + 1) * CHUNK_SIZE_BYTES);
+        dc.send(
+          JSON.stringify({
+            type: 'file-chunk',
+            id,
+            index: i,
+            data: arrayBufferToBase64(slice),
+          } satisfies DataPacket)
+        );
+
+        const pct = Math.min(99, Math.round(((i + 1) / totalChunks) * 100));
+        if (i === 0 || pct % 15 === 0 || i === totalChunks - 1) {
+          setMessagesByContact((prev) => {
+            const list = prev[contactId] || [];
+            return {
+              ...prev,
+              [contactId]: list.map((m) => (m.id === id ? { ...m, transferProgress: pct } : m)),
+            };
+          });
+        }
+      }
+
+      if (dc.readyState === 'open') {
+        dc.send(JSON.stringify({ type: 'file-end', id } satisfies DataPacket));
+      }
+
+      setMessagesByContact((prev) => {
+        const list = prev[contactId] || [];
+        return {
+          ...prev,
+          [contactId]: list.map((m) =>
+            m.id === id ? { ...m, status: 'sent', transferProgress: 100 } : m
+          ),
+        };
+      });
+    },
+    [appendMessage]
+  );
+
   const disconnectContact = useCallback((contactId: string) => {
     const session = sessionsRef.current.get(contactId);
     if (session) {
+      if (session.pingTimer !== undefined) {
+        window.clearInterval(session.pingTimer);
+        session.pingTimer = undefined;
+      }
       session.pc.close();
       sessionsRef.current.delete(contactId);
     }
@@ -991,6 +1389,8 @@ export function useP2PMessenger() {
     connectionStatuses,
     networkMode,
     setNetworkMode,
+    turnConfig,
+    setTurnConfig,
     handshakeStage,
     offerToken,
     answerToken,
@@ -1007,6 +1407,7 @@ export function useP2PMessenger() {
     completeWithAnswer,
     resetHandshake,
     sendMessage,
+    sendFileMessage,
     startCall,
     acceptIncomingCall,
     endOrDeclineCall,

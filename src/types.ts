@@ -14,9 +14,21 @@ export interface ChatMessage {
   text: string;
   timestamp: number;
   status: 'sending' | 'sent' | 'delivered';
-  kind?: 'text' | 'call-log';
+  kind?: 'text' | 'call-log' | 'image' | 'file' | 'audio';
   callDurationSec?: number;
   callMode?: 'audio' | 'video';
+  mediaName?: string;
+  mediaMime?: string;
+  mediaSize?: number;
+  mediaDataUrl?: string;
+  transferProgress?: number;
+}
+
+export interface TurnConfig {
+  enabled: boolean;
+  urls: string;
+  username: string;
+  credential: string;
 }
 
 export interface Contact {

@@ -24,6 +24,8 @@ export default function App() {
     connectionStatuses,
     networkMode,
     setNetworkMode,
+    turnConfig,
+    setTurnConfig,
     handshakeStage,
     offerToken,
     answerToken,
@@ -40,6 +42,7 @@ export default function App() {
     completeWithAnswer,
     resetHandshake,
     sendMessage,
+    sendFileMessage,
     startCall,
     acceptIncomingCall,
     endOrDeclineCall,
@@ -282,9 +285,11 @@ export default function App() {
           {activeTab === 'identity' && identity && (
             <IdentityView
               identity={identity}
+              turnConfig={turnConfig}
               isDark={isDark}
               onToggleTheme={() => setIsDark((prev) => !prev)}
               onUpdateName={updateDisplayName}
+              onUpdateTurnConfig={setTurnConfig}
               onRegenerateKey={regenerateKeyPair}
             />
           )}
@@ -298,6 +303,9 @@ export default function App() {
               onDismissCallError={() => setCallError('')}
               onBack={() => setSelectedContactId(null)}
               onSendMessage={(text) => sendMessage(selectedContact.id, text)}
+              onSendFile={(file, kind, durationSec) =>
+                sendFileMessage(selectedContact.id, file, kind, durationSec)
+              }
               onStartCall={(mode) => startCall(selectedContact.id, mode)}
               onOpenConnect={() => setActiveTab('connect')}
               onDeleteContact={() => {

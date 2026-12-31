@@ -1,21 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, KeyRound, Moon, RefreshCw, Sun } from 'lucide-react';
-import type { Identity } from '../types';
+import { Check, Copy, KeyRound, Moon, RefreshCw, Server, Sun } from 'lucide-react';
+import type { Identity, TurnConfig } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface IdentityViewProps {
   identity: Identity;
+  turnConfig: TurnConfig;
   isDark: boolean;
   onToggleTheme: () => void;
   onUpdateName: (name: string) => void;
+  onUpdateTurnConfig: (cfg: TurnConfig) => void;
   onRegenerateKey: () => void;
 }
 
 export const IdentityView: React.FC<IdentityViewProps> = ({
   identity,
+  turnConfig,
   isDark,
   onToggleTheme,
   onUpdateName,
+  onUpdateTurnConfig,
   onRegenerateKey,
 }) => {
   const [nameInput, setNameInput] = useState(identity.displayName);
@@ -23,15 +27,34 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   const [copiedFp, setCopiedFp] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
+  const [turnDraft, setTurnDraft] = useState<TurnConfig>(turnConfig);
+  const [savedTurn, setSavedTurn] = useState(false);
+
   useEffect(() => {
     setNameInput(identity.displayName);
   }, [identity.displayName]);
+
+  useEffect(() => {
+    setTurnDraft(turnConfig);
+  }, [turnConfig]);
 
   const handleSaveName = (e: React.FormEvent) => {
     e.preventDefault();
     onUpdateName(nameInput);
     setSavedName(true);
     window.setTimeout(() => setSavedName(false), 1600);
+  };
+
+  const handleSaveTurn = (e: React.FormEvent) => {
+    e.preventDefault();
+    onUpdateTurnConfig({
+      enabled: turnDraft.enabled,
+      urls: turnDraft.urls.trim(),
+      username: turnDraft.username.trim(),
+      credential: turnDraft.credential,
+    });
+    setSavedTurn(true);
+    window.setTimeout(() => setSavedTurn(false), 1800);
   };
 
   const handleCopyFp = async () => {
@@ -126,13 +149,118 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
         </div>
       </form>
 
+      {/* Optional Custom TURN Server */}
+      <form
+        onSubmit={handleSaveTurn}
+        className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 space-y-4"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <Server className="mt-0.5 h-5 w-5 shrink-0 text-teal-700 dark:text-teal-400" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Свой TURN-сервер (необязательно)
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Помогает пробить строгий NAT мобильного интернета (4G/5G). Данные хранятся только на этом телефоне и применяются к новым QR-подключениям.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={turnDraft.enabled}
+            onClick={() => {
+              const next = { ...turnDraft, enabled: !turnDraft.enabled };
+              setTurnDraft(next);
+              onUpdateTurnConfig(next);
+            }}
+            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
+              turnDraft.enabled ? 'bg-teal-600' : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                turnDraft.enabled ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        {turnDraft.enabled && (
+          <div className="space-y-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+            <div>
+              <label
+                htmlFor="turn-urls-input"
+                className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
+              >
+                Адрес TURN / TURNS (можно несколько через запятую)
+              </label>
+              <input
+                id="turn-urls-input"
+                type="text"
+                value={turnDraft.urls}
+                onChange={(e) => setTurnDraft({ ...turnDraft, urls: e.target.value })}
+                placeholder="turn:turn.example.com:3478, turns:turn.example.com:5349"
+                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="turn-user-input"
+                  className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
+                >
+                  Логин
+                </label>
+                <input
+                  id="turn-user-input"
+                  type="text"
+                  autoComplete="off"
+                  value={turnDraft.username}
+                  onChange={(e) => setTurnDraft({ ...turnDraft, username: e.target.value })}
+                  placeholder="username"
+                  className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="turn-pass-input"
+                  className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
+                >
+                  Пароль
+                </label>
+                <input
+                  id="turn-pass-input"
+                  type="password"
+                  autoComplete="off"
+                  value={turnDraft.credential}
+                  onChange={(e) => setTurnDraft({ ...turnDraft, credential: e.target.value })}
+                  placeholder="password"
+                  className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              className="min-h-[44px] rounded-xl bg-teal-700 px-5 py-2 text-xs font-semibold text-white transition hover:bg-teal-600"
+            >
+              {savedTurn ? 'TURN сохранён' : 'Сохранить TURN'}
+            </button>
+          </div>
+        )}
+      </form>
+
       {/* Install on Android / iPhone */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 space-y-3">
         <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
           Установка как приложение на Android
         </h2>
         <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-          Это PWA-приложение устанавливается на рабочий экран Android прямо из Chrome без APK-файлов и работает даже без интернета (в локальной Wi-Fi сети).
+          Это PWA-приложение устанавливается на рабочий экран Android прямо из Chrome и работает даже без интернета (в локальной Wi-Fi сети).
         </p>
         <div className="flex flex-wrap items-center gap-3 pt-1">
           <PWAInstallButton />

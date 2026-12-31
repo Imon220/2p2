@@ -27,6 +27,8 @@ export default function App() {
     connectionStatuses,
     contactPhases,
     lastPeerSeenAt,
+    onlinePresence,
+    routeProfiles,
     networkMode,
     setNetworkMode,
     turnConfig,
@@ -122,6 +124,10 @@ export default function App() {
   };
 
   const totalUnread = contacts.reduce((sum, c) => sum + c.unreadCount, 0);
+  const onlineContacts = useMemo(
+    () => contacts.filter((c) => onlinePresence[c.id] === 'p2p' || onlinePresence[c.id] === 'relay'),
+    [contacts, onlinePresence]
+  );
   const isMobileChatOpen = activeTab === 'chats' && !!selectedContact;
 
   return (
@@ -240,6 +246,42 @@ export default function App() {
             </div>
           )}
 
+          {/* Live Online Contacts Strip */}
+          {onlineContacts.length > 0 && (
+            <div className="border-b border-slate-100 px-3 py-2.5 dark:border-slate-800/80">
+              <div className="mb-1.5 flex items-center gap-1.5 px-1 text-[11px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                <span>Сейчас в сети · {onlineContacts.length}</span>
+              </div>
+              <div className="flex gap-2.5 overflow-x-auto pb-0.5">
+                {onlineContacts.map((c) => {
+                  const presence = onlinePresence[c.id];
+                  const isDirect = presence === 'p2p';
+                  return (
+                    <button
+                      key={`online-${c.id}`}
+                      type="button"
+                      onClick={() => handleSelectContact(c.id)}
+                      className="flex w-14 shrink-0 flex-col items-center gap-1 text-center transition hover:opacity-85"
+                    >
+                      <div className="relative flex h-11 w-11 items-center justify-center rounded-full bg-gradient-to-br from-teal-600 to-teal-800 text-xs font-bold text-white shadow-sm ring-2 ring-emerald-500/35">
+                        {Array.from(c.displayName).slice(0, 2).join('').toUpperCase()}
+                        <span
+                          className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-white dark:border-slate-900 ${
+                            isDirect ? 'bg-emerald-500' : 'bg-sky-500 animate-pulse'
+                          }`}
+                        />
+                      </div>
+                      <span className="w-full truncate text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                        {c.displayName.split(' ')[0]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div className="flex-1 overflow-y-auto pb-20 lg:pb-4">
             {contacts.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center px-6 py-16 text-center">
@@ -270,21 +312,34 @@ export default function App() {
                 {filteredContacts.map((c) => {
                   const status = connectionStatuses[c.id] || 'disconnected';
                   const phase = contactPhases[c.id] || 'idle';
+                  const presence = onlinePresence[c.id] || 'offline';
+                  const route = routeProfiles[c.id];
                   const isSelected = selectedContactId === c.id && activeTab === 'chats';
                   const lastMsgList = messagesByContact[c.id] || [];
                   const lastMsgObj = lastMsgList[lastMsgList.length - 1];
 
+                  const routeTag =
+                    route?.lastTransport === 'host'
+                      ? 'Wi-Fi'
+                      : route?.lastTransport === 'relay'
+                        ? 'TURN'
+                        : route?.lastTransport === 'srflx' || route?.lastTransport === 'prflx'
+                          ? 'P2P'
+                          : '';
+
                   const previewText = lastMsgObj
                     ? `${lastMsgObj.sender === 'me' ? 'Вы: ' : ''}${lastMsgObj.text}`
                     : status === 'connected'
-                      ? 'В сети · можно писать и звонить'
-                      : phase === 'handshaking'
-                        ? 'Подключение...'
-                        : phase === 'ice-failed'
-                          ? 'Нет прямого P2P (проверьте Wi-Fi / TURN)'
-                          : c.relaySecret
-                            ? 'Поиск собеседника...'
-                            : 'Обновите QR для авто-связи';
+                      ? `В сети${routeTag ? ` · ${routeTag}` : ''}`
+                      : presence === 'relay'
+                        ? 'В приложении · подключение...'
+                        : phase === 'handshaking'
+                          ? 'Подключение...'
+                          : phase === 'ice-failed'
+                            ? 'Нет прямого P2P (проверьте Wi-Fi / TURN)'
+                            : c.relaySecret
+                              ? 'Не в сети · авто-связь готова'
+                              : 'Обновите QR для авто-связи';
 
                   return (
                     <button
@@ -299,18 +354,36 @@ export default function App() {
                     >
                       <div className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-teal-600 to-teal-800 text-sm font-bold text-white shadow-sm">
                         {Array.from(c.displayName).slice(0, 2).join('').toUpperCase()}
-                        {status === 'connected' && (
+                        {presence === 'p2p' && (
                           <span
                             className="absolute bottom-0 right-0 h-3.5 w-3.5 rounded-full border-2 border-white bg-emerald-500 dark:border-slate-900"
-                            aria-label="В сети"
+                            aria-label="В сети (P2P)"
+                          />
+                        )}
+                        {presence === 'relay' && (
+                          <span
+                            className="absolute bottom-0 right-0 h-3.5 w-3.5 rounded-full border-2 border-white bg-sky-500 animate-pulse dark:border-slate-900"
+                            aria-label="В приложении (установка связи)"
                           />
                         )}
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-[15px] font-semibold text-slate-900 dark:text-slate-100">
-                            {c.displayName}
-                          </span>
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="truncate text-[15px] font-semibold text-slate-900 dark:text-slate-100">
+                              {c.displayName}
+                            </span>
+                            {presence === 'p2p' && (
+                              <span className="shrink-0 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                онлайн{routeTag ? ` · ${routeTag}` : ''}
+                              </span>
+                            )}
+                            {presence === 'relay' && (
+                              <span className="shrink-0 text-[10px] font-medium text-sky-600 dark:text-sky-400">
+                                в сети
+                              </span>
+                            )}
+                          </div>
                           {c.lastTimestamp && (
                             <span className="shrink-0 text-[11px] text-slate-400 tabular-nums">
                               {new Date(c.lastTimestamp).toLocaleTimeString('ru-RU', {
@@ -327,7 +400,9 @@ export default function App() {
                                 ? 'text-amber-600 dark:text-amber-400'
                                 : status === 'connected' && !lastMsgObj
                                   ? 'text-emerald-600 dark:text-emerald-400'
-                                  : 'text-slate-500 dark:text-slate-400'
+                                  : presence === 'relay' && !lastMsgObj
+                                    ? 'text-sky-600 dark:text-sky-400'
+                                    : 'text-slate-500 dark:text-slate-400'
                             }`}
                           >
                             {previewText}
@@ -397,6 +472,8 @@ export default function App() {
               messages={messagesByContact[selectedContact.id] || []}
               status={connectionStatuses[selectedContact.id] || 'disconnected'}
               phase={contactPhases[selectedContact.id] || 'idle'}
+              presence={onlinePresence[selectedContact.id] || 'offline'}
+              routeProfile={routeProfiles[selectedContact.id]}
               lastSeenAt={lastPeerSeenAt[selectedContact.id]}
               relayEnabled={relayConfig.enabled && networkMode === 'internet'}
               connectedRelayCount={connectedRelayCount}

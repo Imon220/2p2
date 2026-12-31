@@ -58,6 +58,19 @@ export type ConnectionPhase =
   | 'ice-failed'
   | 'connected';
 
+export type PeerPresence = 'p2p' | 'relay' | 'offline';
+
+export type TransportType = 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown';
+
+export interface PeerRouteProfile {
+  lastTransport?: TransportType;
+  lastRttMs?: number;
+  lastSuccessAt?: number;
+  successCount: number;
+  directFailStreak: number;
+  preferredPolicy?: 'all' | 'relay';
+}
+
 export type NetworkMode = 'internet' | 'local-only';
 
 export type HandshakeStage =

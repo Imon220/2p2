@@ -14,7 +14,8 @@ const SIGNAL_EVENT_KIND = 20001;
 
 export type RelaySignal =
   | { t: 'here'; from: string; name: string; words: string; ts: number }
-  | { t: 'offer'; from: string; to: string; sdp: string; ice: string[]; ts: number }
+  | { t: 'bye'; from: string; ts: number }
+  | { t: 'offer'; from: string; to: string; sdp: string; ice: string[]; ts: number; restart?: boolean }
   | { t: 'answer'; from: string; to: string; sdp: string; ice: string[]; ts: number }
   | { t: 'ice'; from: string; to: string; cand: RTCIceCandidateInit; ts: number };
 
@@ -197,6 +198,11 @@ export class NostrSignalingClient {
     this.seenEvents.add(event.id);
     const results = this.pool.publish(this.relays, event);
     await Promise.any(results).catch(() => {});
+  }
+
+  publishBestEffort(relaySecret: string, signal: RelaySignal): void {
+    if (!relaySecret || this.relays.length === 0) return;
+    void this.publish(relaySecret, signal).catch(() => {});
   }
 
   getConnectedRelayCount(): number {

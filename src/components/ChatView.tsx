@@ -22,7 +22,14 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import type { ChatMessage, ConnectionPhase, ConnectionStatus, Contact } from '../types';
+import type {
+  ChatMessage,
+  ConnectionPhase,
+  ConnectionStatus,
+  Contact,
+  PeerPresence,
+  PeerRouteProfile,
+} from '../types';
 import { formatFileSize } from '../utils/mediaTransfer';
 
 interface ChatViewProps {
@@ -30,6 +37,8 @@ interface ChatViewProps {
   messages: ChatMessage[];
   status: ConnectionStatus;
   phase: ConnectionPhase;
+  presence?: PeerPresence;
+  routeProfile?: PeerRouteProfile;
   lastSeenAt?: number;
   relayEnabled: boolean;
   connectedRelayCount: number;
@@ -85,6 +94,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   messages,
   status,
   phase,
+  presence = 'offline',
+  routeProfile,
   lastSeenAt,
   relayEnabled,
   connectedRelayCount,
@@ -141,17 +152,34 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const isConnected = status === 'connected';
 
+  const transportLabel = useMemo(() => {
+    switch (routeProfile?.lastTransport) {
+      case 'host':
+        return 'Wi-Fi';
+      case 'srflx':
+      case 'prflx':
+        return 'P2P';
+      case 'relay':
+        return 'TURN';
+      default:
+        return '';
+    }
+  }, [routeProfile?.lastTransport]);
+
   const headerSubtitle = useMemo(() => {
-    if (isConnected) return 'в сети';
+    if (isConnected) {
+      const rtt = routeProfile?.lastRttMs ? ` · ${routeProfile.lastRttMs} мс` : '';
+      return `в сети${transportLabel ? ` · ${transportLabel}` : ''}${rtt}`;
+    }
     if (!contact.relaySecret) return 'нужен разовый QR';
     if (!relayEnabled) return 'автопоиск выключен';
     if (connectedRelayCount === 0) return 'подключение к сети...';
-    if (phase === 'handshaking') return 'установка связи...';
+    if (phase === 'handshaking' || presence === 'relay') return 'в сети · установка связи...';
     if (phase === 'ice-failed') return 'ограничение сети (NAT)';
     if (status === 'connecting' || phase === 'searching') return 'поиск собеседника...';
     const seen = formatLastSeen(lastSeenAt || contact.lastTimestamp);
     return seen || 'не в сети';
-  }, [connectedRelayCount, contact.lastTimestamp, contact.relaySecret, isConnected, lastSeenAt, phase, relayEnabled, status]);
+  }, [connectedRelayCount, contact.lastTimestamp, contact.relaySecret, isConnected, lastSeenAt, phase, presence, relayEnabled, routeProfile?.lastRttMs, status, transportLabel]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -419,6 +447,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
               {Array.from(contact.displayName).slice(0, 2).join('').toUpperCase()}
               {isConnected && (
                 <span className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white bg-emerald-500 dark:border-slate-900" />
+              )}
+              {!isConnected && presence === 'relay' && (
+                <span className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white bg-sky-500 animate-pulse dark:border-slate-900" />
               )}
             </div>
             <div className="min-w-0">
@@ -918,6 +949,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   {contact.relaySecret ? 'Включено (Nostr E2EE)' : 'Нет — обновите QR один раз'}
                 </p>
               </div>
+              {routeProfile && routeProfile.successCount > 0 && (
+                <div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Запомненный маршрут
+                  </p>
+                  <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                    {transportLabel || 'Прямой P2P'}
+                    {routeProfile.lastRttMs ? ` · ${routeProfile.lastRttMs} мс` : ''}
+                    {` · подключений: ${routeProfile.successCount}`}
+                    {routeProfile.preferredPolicy === 'relay' ? ' (приоритет TURN)' : ''}
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="mt-4 space-y-2">

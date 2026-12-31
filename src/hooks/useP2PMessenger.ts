@@ -9,7 +9,10 @@ import type {
   HandshakeStage,
   Identity,
   NetworkMode,
+  PeerPresence,
+  PeerRouteProfile,
   RelayConfig,
+  TransportType,
   TurnConfig,
 } from '../types';
 import {
@@ -42,6 +45,7 @@ const STORAGE_MESSAGES = 'klyuch_messages_v1';
 const STORAGE_NET_MODE = 'klyuch_network_mode_v1';
 const STORAGE_TURN = 'klyuch_turn_v1';
 const STORAGE_RELAY = 'klyuch_relay_v1';
+const STORAGE_ROUTES = 'klyuch_routes_v1';
 
 const DEFAULT_TURN_CONFIG: TurnConfig = {
   enabled: false,
@@ -103,11 +107,17 @@ interface PeerSession {
   pendingIce: RTCIceCandidateInit[];
   pingTimer?: number;
   lastPongAt?: number;
+  usedRelayPolicy?: boolean;
+  iceRestarted?: boolean;
 }
 
-function getIceConfig(mode: NetworkMode, turnConfig: TurnConfig): RTCConfiguration {
+function getIceConfig(
+  mode: NetworkMode,
+  turnConfig: TurnConfig,
+  forceRelay = false
+): RTCConfiguration {
   if (mode === 'local-only') {
-    return { iceServers: [] };
+    return { iceServers: [], iceCandidatePoolSize: 2 };
   }
   const iceServers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -115,7 +125,8 @@ function getIceConfig(mode: NetworkMode, turnConfig: TurnConfig): RTCConfigurati
     { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:stun.services.mozilla.com:3478' },
   ];
-  if (turnConfig.enabled && turnConfig.urls.trim()) {
+  const hasTurn = Boolean(turnConfig.enabled && turnConfig.urls.trim());
+  if (hasTurn) {
     const parsedUrls = turnConfig.urls
       .split(/[\n,]+/)
       .map((u) => u.trim())
@@ -127,7 +138,54 @@ function getIceConfig(mode: NetworkMode, turnConfig: TurnConfig): RTCConfigurati
       iceServers.push(turnEntry);
     }
   }
-  return { iceServers };
+  return {
+    iceServers,
+    iceCandidatePoolSize: 6,
+    iceTransportPolicy: forceRelay && hasTurn ? 'relay' : 'all',
+  };
+}
+
+async function inspectSelectedRoute(
+  pc: RTCPeerConnection
+): Promise<{ transport: TransportType; rttMs?: number } | null> {
+  try {
+    const stats = await pc.getStats();
+    let activePair: Record<string, unknown> | null = null;
+    const candidates = new Map<string, Record<string, unknown>>();
+
+    stats.forEach((report) => {
+      const r = report as unknown as Record<string, unknown>;
+      if (r.type === 'local-candidate' || r.type === 'remote-candidate') {
+        candidates.set(String(r.id), r);
+      } else if (r.type === 'transport' && r.selectedCandidatePairId) {
+        const pair = stats.get(String(r.selectedCandidatePairId)) as
+          | Record<string, unknown>
+          | undefined;
+        if (pair) activePair = pair;
+      } else if (r.type === 'candidate-pair' && (r.nominated || r.selected) && r.state === 'succeeded') {
+        if (!activePair) activePair = r;
+      }
+    });
+
+    if (!activePair) return null;
+    const pair = activePair as Record<string, unknown>;
+    const localCand = candidates.get(String(pair.localCandidateId || ''));
+    const remoteCand = candidates.get(String(pair.remoteCandidateId || ''));
+    const localType = String(localCand?.candidateType || 'unknown');
+    const remoteType = String(remoteCand?.candidateType || 'unknown');
+
+    let transport: TransportType = 'unknown';
+    if (localType === 'relay' || remoteType === 'relay') transport = 'relay';
+    else if (localType === 'prflx' || remoteType === 'prflx') transport = 'prflx';
+    else if (localType === 'srflx' || remoteType === 'srflx') transport = 'srflx';
+    else if (localType === 'host' && remoteType === 'host') transport = 'host';
+
+    const rttSec = typeof pair.currentRoundTripTime === 'number' ? pair.currentRoundTripTime : undefined;
+    const rttMs = rttSec !== undefined ? Math.max(1, Math.round(rttSec * 1000)) : undefined;
+    return { transport, rttMs };
+  } catch {
+    return null;
+  }
 }
 
 function filterExtraCandidates(sdp: string, candidates: string[]): string[] {
@@ -268,6 +326,10 @@ export function useP2PMessenger() {
   const [connectionStatuses, setConnectionStatuses] = useState<Record<string, ConnectionStatus>>({});
   const [contactPhases, setContactPhases] = useState<Record<string, ConnectionPhase>>({});
   const [lastPeerSeenAt, setLastPeerSeenAt] = useState<Record<string, number>>({});
+  const [routeProfiles, setRouteProfiles] = useState<Record<string, PeerRouteProfile>>(() =>
+    loadJson<Record<string, PeerRouteProfile>>(STORAGE_ROUTES, {})
+  );
+  const [presenceNow, setPresenceNow] = useState<number>(() => Date.now());
   const [handshakeStage, setHandshakeStage] = useState<HandshakeStage>('idle');
   const [offerToken, setOfferToken] = useState<string>('');
   const [answerToken, setAnswerToken] = useState<string>('');
@@ -300,6 +362,24 @@ export function useP2PMessenger() {
   const negotiatingPeersRef = useRef<Map<string, number>>(new Map());
   const lastHereReplyRef = useRef<Map<string, number>>(new Map());
   const lastPeerSeenRef = useRef<Map<string, number>>(new Map());
+  const routeProfilesRef = useRef<Record<string, PeerRouteProfile>>(routeProfiles);
+
+  useEffect(() => {
+    routeProfilesRef.current = routeProfiles;
+    try {
+      localStorage.setItem(STORAGE_ROUTES, JSON.stringify(routeProfiles));
+    } catch {
+      // ignore
+    }
+  }, [routeProfiles]);
+
+  // Periodically expire stale relay presence indicators on the chat list
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setPresenceNow(Date.now());
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     messagesRef.current = messagesByContact;
@@ -523,6 +603,47 @@ export function useP2PMessenger() {
     [clearConnectTimer]
   );
 
+  const recordRouteSuccess = useCallback((contactId: string, pc: RTCPeerConnection) => {
+    const capture = async () => {
+      const info = await inspectSelectedRoute(pc);
+      if (!info) return;
+      setRouteProfiles((prev) => {
+        const current = prev[contactId] || { successCount: 0, directFailStreak: 0 };
+        const isRelay = info.transport === 'relay';
+        return {
+          ...prev,
+          [contactId]: {
+            lastTransport: info.transport,
+            lastRttMs: info.rttMs ?? current.lastRttMs,
+            lastSuccessAt: Date.now(),
+            successCount: current.successCount + 1,
+            directFailStreak: isRelay ? current.directFailStreak : 0,
+            preferredPolicy: isRelay && current.directFailStreak >= 2 ? 'relay' : 'all',
+          },
+        };
+      });
+    };
+    void capture();
+    window.setTimeout(() => {
+      if (pc.connectionState === 'connected') void capture();
+    }, 1800);
+  }, []);
+
+  const recordRouteFailure = useCallback((contactId: string, wasRelayPolicy: boolean) => {
+    setRouteProfiles((prev) => {
+      const current = prev[contactId] || { successCount: 0, directFailStreak: 0 };
+      const nextStreak = wasRelayPolicy ? current.directFailStreak : current.directFailStreak + 1;
+      return {
+        ...prev,
+        [contactId]: {
+          ...current,
+          directFailStreak: nextStreak,
+          preferredPolicy: nextStreak >= 2 ? 'relay' : current.preferredPolicy || 'all',
+        },
+      };
+    });
+  }, []);
+
   const cleanupCallMedia = useCallback((contactId?: string) => {
     stopRingtone();
     if (localStreamRef.current) {
@@ -673,6 +794,7 @@ export function useP2PMessenger() {
           lastPeerSeenRef.current.set(session.contactId, Date.now());
           setLastConnectedContactId(session.contactId);
           flushPendingMessages(session.contactId, dc);
+          recordRouteSuccess(session.contactId, session.pc);
         }
         setHandshakeStage('idle');
       };
@@ -726,6 +848,7 @@ export function useP2PMessenger() {
             setLastConnectedContactId(packet.fp);
             setHandshakeStage('idle');
             flushPendingMessages(packet.fp, dc);
+            recordRouteSuccess(packet.fp, session.pc);
             return;
           }
 
@@ -918,7 +1041,7 @@ export function useP2PMessenger() {
         }
       };
     },
-    [appendMessage, clearConnectTimer, clearDisconnectTimer, clearHandshakeTimer, finishCallLocally, flushPendingMessages, upsertContact]
+    [appendMessage, clearConnectTimer, clearDisconnectTimer, clearHandshakeTimer, finishCallLocally, flushPendingMessages, recordRouteSuccess, upsertContact]
   );
 
   const wirePeerConnection = useCallback(
@@ -977,14 +1100,48 @@ export function useP2PMessenger() {
         // Ignore state transitions from stale/replaced PeerConnections
         if (sessionsRef.current.get(cid) !== session) return;
         if (pc.connectionState === 'connected') {
+          session.iceRestarted = false;
           clearDisconnectTimer(cid);
           clearConnectTimer(cid);
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'connected' }));
           setContactPhases((prev) => ({ ...prev, [cid]: 'connected' }));
+          recordRouteSuccess(cid, pc);
         } else if (pc.connectionState === 'connecting') {
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'connecting' }));
           setContactPhases((prev) => ({ ...prev, [cid]: 'handshaking' }));
         } else if (pc.connectionState === 'disconnected') {
+          // Try seamless ICE restart on initiator side for Wi-Fi <-> LTE handoff before dropping call
+          const me = identityRef.current;
+          if (
+            !session.iceRestarted &&
+            session.relaySecret &&
+            me &&
+            me.fingerprint > cid &&
+            nostrRef.current &&
+            pc.signalingState === 'stable'
+          ) {
+            session.iceRestarted = true;
+            void (async () => {
+              try {
+                const restartOffer = await pc.createOffer({ iceRestart: true });
+                await pc.setLocalDescription(restartOffer);
+                const rawIce = await collectIceCandidates(pc, 420, true);
+                const finalSdp = pc.localDescription?.sdp || restartOffer.sdp || '';
+                const ice = filterExtraCandidates(finalSdp, rawIce);
+                await nostrRef.current?.publish(session.relaySecret!, {
+                  t: 'offer',
+                  from: me.fingerprint,
+                  to: cid,
+                  sdp: finalSdp,
+                  ice,
+                  ts: Date.now(),
+                  restart: true,
+                });
+              } catch {
+                // Fallback disconnect grace timer handles teardown if restart fails
+              }
+            })();
+          }
           // Allow a brief grace period for mobile Wi-Fi/LTE handoff before ending call
           if (!disconnectTimersRef.current.has(cid)) {
             const timer = window.setTimeout(() => {
@@ -997,7 +1154,7 @@ export function useP2PMessenger() {
                   finishCallLocally('ended');
                 }
               }
-            }, 6000);
+            }, 6500);
             disconnectTimersRef.current.set(cid, timer);
           }
         } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
@@ -1006,6 +1163,55 @@ export function useP2PMessenger() {
           negotiatingPeersRef.current.delete(cid);
           const seenAt = lastPeerSeenRef.current.get(cid) || 0;
           const peerWasOnline = seenAt > 0 && Date.now() - seenAt < 30000;
+          if (pc.connectionState === 'failed' && peerWasOnline) {
+            recordRouteFailure(cid, Boolean(session.usedRelayPolicy));
+            // Immediate automatic TURN relay fallback when direct STUN hole-punching fails
+            const me = identityRef.current;
+            const hasTurn = Boolean(turnConfigRef.current.enabled && turnConfigRef.current.urls.trim());
+            if (
+              hasTurn &&
+              !session.usedRelayPolicy &&
+              session.relaySecret &&
+              me &&
+              me.fingerprint > cid &&
+              nostrRef.current
+            ) {
+              void (async () => {
+                try {
+                  if (session.pingTimer !== undefined) window.clearInterval(session.pingTimer);
+                  pc.close();
+                  const relayPc = new RTCPeerConnection(
+                    getIceConfig(networkModeRef.current, turnConfigRef.current, true)
+                  );
+                  const relaySession = wirePeerConnection(relayPc, cid, session.relaySecret);
+                  relaySession.usedRelayPolicy = true;
+                  sessionsRef.current.set(cid, relaySession);
+                  setConnectionStatuses((prev) => ({ ...prev, [cid]: 'connecting' }));
+                  setContactPhases((prev) => ({ ...prev, [cid]: 'handshaking' }));
+                  scheduleConnectTimeout(cid, 14000);
+                  const dc = relayPc.createDataChannel('klyuch', { ordered: true });
+                  wireDataChannel(relaySession, dc, cid);
+                  const offer = await relayPc.createOffer();
+                  await relayPc.setLocalDescription(offer);
+                  const rawIce = await collectIceCandidates(relayPc, 550, true);
+                  const finalSdp = relayPc.localDescription?.sdp || offer.sdp || '';
+                  const ice = filterExtraCandidates(finalSdp, rawIce);
+                  await nostrRef.current?.publish(session.relaySecret!, {
+                    t: 'offer',
+                    from: me.fingerprint,
+                    to: cid,
+                    sdp: finalSdp,
+                    ice,
+                    ts: Date.now(),
+                  });
+                } catch {
+                  setConnectionStatuses((prev) => ({ ...prev, [cid]: 'disconnected' }));
+                  setContactPhases((prev) => ({ ...prev, [cid]: 'ice-failed' }));
+                }
+              })();
+              return;
+            }
+          }
           setConnectionStatuses((prev) => ({ ...prev, [cid]: 'disconnected' }));
           setContactPhases((prev) => ({
             ...prev,
@@ -1019,7 +1225,7 @@ export function useP2PMessenger() {
 
       return session;
     },
-    [clearConnectTimer, clearDisconnectTimer, finishCallLocally]
+    [clearConnectTimer, clearDisconnectTimer, finishCallLocally, recordRouteFailure, recordRouteSuccess, scheduleConnectTimeout, wireDataChannel]
   );
 
   const createOfferQR = useCallback(async () => {
@@ -1377,6 +1583,20 @@ export function useP2PMessenger() {
       const existingSession = sessionsRef.current.get(peerFp);
       const isAlreadyOpen = existingSession?.dc?.readyState === 'open';
 
+      if (signal.t === 'bye') {
+        lastPeerSeenRef.current.delete(peerFp);
+        setLastPeerSeenAt((prev) => {
+          const copy = { ...prev };
+          delete copy[peerFp];
+          return copy;
+        });
+        if (!isAlreadyOpen) {
+          setContactPhases((prev) => ({ ...prev, [peerFp]: 'idle' }));
+          setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'disconnected' }));
+        }
+        return;
+      }
+
       const nowSeen = Date.now();
       lastPeerSeenRef.current.set(peerFp, nowSeen);
       setLastPeerSeenAt((prev) => ({ ...prev, [peerFp]: nowSeen }));
@@ -1419,8 +1639,15 @@ export function useP2PMessenger() {
               existingSession.pc.close();
             }
 
-            const pc = new RTCPeerConnection(getIceConfig(networkModeRef.current, turnConfigRef.current));
+            const route = routeProfilesRef.current[peerFp];
+            const hasTurn = Boolean(turnConfigRef.current.enabled && turnConfigRef.current.urls.trim());
+            const preferRelay = Boolean(hasTurn && route?.preferredPolicy === 'relay');
+
+            const pc = new RTCPeerConnection(
+              getIceConfig(networkModeRef.current, turnConfigRef.current, preferRelay)
+            );
             const session = wirePeerConnection(pc, peerFp, relaySecret);
+            session.usedRelayPolicy = preferRelay;
             sessionsRef.current.set(peerFp, session);
             setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'connecting' }));
             scheduleConnectTimeout(peerFp, 14000);
@@ -1464,6 +1691,34 @@ export function useP2PMessenger() {
       if (signal.to !== me.fingerprint) return;
 
       if (signal.t === 'offer') {
+        // Support in-place ICE restart without tearing down active calls/DataChannel
+        if (signal.restart && existingSession && existingSession.pc.signalingState !== 'closed') {
+          try {
+            await existingSession.pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+            for (const cand of signal.ice) {
+              await existingSession.pc
+                .addIceCandidate({ candidate: cand, sdpMid: '0', sdpMLineIndex: 0 })
+                .catch(() => {});
+            }
+            const answer = await existingSession.pc.createAnswer();
+            await existingSession.pc.setLocalDescription(answer);
+            const rawIce = await collectIceCandidates(existingSession.pc, 420, true);
+            const finalSdp = existingSession.pc.localDescription?.sdp || answer.sdp || '';
+            const ice = filterExtraCandidates(finalSdp, rawIce);
+            await nostrRef.current?.publish(relaySecret, {
+              t: 'answer',
+              from: me.fingerprint,
+              to: peerFp,
+              sdp: finalSdp,
+              ice,
+              ts: Date.now(),
+            });
+            return;
+          } catch {
+            // Fall through to fresh PeerConnection below
+          }
+        }
+
         if (isAlreadyOpen) return;
         const matchedInvite = pendingInviteSecretRef.current === relaySecret;
         if (matchedInvite) {
@@ -1484,8 +1739,15 @@ export function useP2PMessenger() {
             existingSession.pc.close();
           }
 
-          const pc = new RTCPeerConnection(getIceConfig(networkModeRef.current, turnConfigRef.current));
+          const route = routeProfilesRef.current[peerFp];
+          const hasTurn = Boolean(turnConfigRef.current.enabled && turnConfigRef.current.urls.trim());
+          const preferRelay = Boolean(hasTurn && route?.preferredPolicy === 'relay');
+
+          const pc = new RTCPeerConnection(
+            getIceConfig(networkModeRef.current, turnConfigRef.current, preferRelay)
+          );
           const session = wirePeerConnection(pc, peerFp, relaySecret);
+          session.usedRelayPolicy = preferRelay;
           sessionsRef.current.set(peerFp, session);
           setConnectionStatuses((prev) => ({ ...prev, [peerFp]: 'connecting' }));
           scheduleConnectTimeout(peerFp, 14000);
@@ -1587,9 +1849,19 @@ export function useP2PMessenger() {
     const onOnline = () => {
       publishHereForDisconnected();
     };
+    const onPageHide = () => {
+      const me = identityRef.current;
+      if (!me || !nostrRef.current) return;
+      const bye: RelaySignal = { t: 'bye', from: me.fingerprint, ts: Date.now() };
+      contactsRef.current.forEach((c) => {
+        if (c.relaySecret) nostrRef.current?.publishBestEffort(c.relaySecret, bye);
+      });
+    };
 
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('online', onOnline);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onPageHide);
 
     return () => {
       active = false;
@@ -1599,6 +1871,8 @@ export function useP2PMessenger() {
       window.clearInterval(heartbeat);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onPageHide);
     };
   }, [
     myFingerprint,
@@ -2095,6 +2369,20 @@ export function useP2PMessenger() {
     [disconnectContact]
   );
 
+  const onlinePresence: Record<string, PeerPresence> = {};
+  contacts.forEach((c) => {
+    if (connectionStatuses[c.id] === 'connected') {
+      onlinePresence[c.id] = 'p2p';
+    } else {
+      const seenAt = lastPeerSeenAt[c.id];
+      if (seenAt && presenceNow - seenAt < 25000) {
+        onlinePresence[c.id] = 'relay';
+      } else {
+        onlinePresence[c.id] = 'offline';
+      }
+    }
+  });
+
   return {
     identity,
     contacts,
@@ -2102,6 +2390,8 @@ export function useP2PMessenger() {
     connectionStatuses,
     contactPhases,
     lastPeerSeenAt,
+    onlinePresence,
+    routeProfiles,
     networkMode,
     setNetworkMode,
     turnConfig,

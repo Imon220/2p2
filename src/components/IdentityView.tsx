@@ -13,9 +13,19 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { APP_BUILD_DATE, APP_DISPLAY_VERSION } from '../constants/version';
+import { APP_BUILD_DATE, APP_DISPLAY_VERSION, APP_VERSION } from '../constants/version';
 import type { Identity, RelayConfig, TurnConfig } from '../types';
-import { checkForAppUpdate, isRunningAsStandalone } from '../utils/appUpdate';
+import {
+  checkForAppUpdate,
+  checkLatestGitHubRelease,
+  isRunningAsStandalone,
+  type GitHubReleaseInfo,
+} from '../utils/appUpdate';
+import {
+  decryptBackupJson,
+  encryptBackupJson,
+  isEncryptedBackup,
+} from '../utils/cryptoIdentity';
 import { DEFAULT_NOSTR_RELAYS } from '../utils/nostrSignaling';
 import {
   getNotificationPermission,
@@ -72,9 +82,11 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   const [relayDraft, setRelayDraft] = useState<RelayConfig>(relayConfig);
   const [savedRelay, setSavedRelay] = useState(false);
 
+  const [backupPassword, setBackupPassword] = useState('');
   const [backupStatus, setBackupStatus] = useState('');
   const [backupError, setBackupError] = useState('');
   const [updateStatus, setUpdateStatus] = useState('');
+  const [availableRelease, setAvailableRelease] = useState<GitHubReleaseInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [notifPerm, setNotifPerm] = useState<NotificationPermState>(() => getNotificationPermission());
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -131,24 +143,28 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
     }
   };
 
-  const handleExportBackup = () => {
+  const handleExportBackup = async () => {
     setBackupError('');
     setBackupStatus('');
     try {
-      const json = onExportBackup();
-      const blob = new Blob([json], { type: 'application/json' });
+      const plainJson = onExportBackup();
+      const pw = backupPassword.trim();
+      const payload = pw ? await encryptBackupJson(plainJson, pw) : plainJson;
+      const blob = new Blob([payload], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `klyuch-backup-${APP_DISPLAY_VERSION}.json`;
+      a.download = pw
+        ? `klyuch-backup-${APP_DISPLAY_VERSION}-encrypted.json`
+        : `klyuch-backup-${APP_DISPLAY_VERSION}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      setBackupStatus('Резервная копия сохранена');
-      window.setTimeout(() => setBackupStatus(''), 2500);
-    } catch {
-      setBackupError('Не удалось создать файл резервной копии.');
+      setBackupStatus(pw ? 'Зашифрованная копия сохранена' : 'Копия сохранена (без пароля)');
+      window.setTimeout(() => setBackupStatus(''), 3000);
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : 'Не удалось создать файл резервной копии.');
     }
   };
 
@@ -160,7 +176,10 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
     setBackupStatus('');
     try {
       const text = await file.text();
-      const res = onImportBackup(text);
+      const decoded = isEncryptedBackup(text)
+        ? await decryptBackupJson(text, backupPassword.trim())
+        : text;
+      const res = onImportBackup(decoded);
       setBackupStatus(`Восстановлено · контактов: ${res.contactsCount}`);
       window.setTimeout(() => setBackupStatus(''), 3500);
     } catch (err) {
@@ -174,16 +193,26 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
     if (checkingUpdate) return;
     setCheckingUpdate(true);
     setUpdateStatus('');
-    const result = await checkForAppUpdate();
-    if (result === 'updated') {
-      setUpdateStatus('Найдено обновление — перезапуск...');
-    } else if (result === 'unsupported') {
-      setUpdateStatus('Обновление доступно через новый APK / страницу');
+    setAvailableRelease(null);
+
+    const [swResult, ghRelease] = await Promise.all([
+      checkForAppUpdate(),
+      checkLatestGitHubRelease(APP_VERSION),
+    ]);
+
+    if (swResult === 'updated') {
+      setUpdateStatus('Найдено веб-обновление — перезапуск...');
+    } else if (ghRelease?.isNewer) {
+      setAvailableRelease(ghRelease);
+      setUpdateStatus(`Доступна новая версия v${ghRelease.version}`);
+    } else if (ghRelease) {
+      setUpdateStatus(`У вас последняя версия (${APP_DISPLAY_VERSION})`);
+    } else if (swResult === 'unsupported') {
+      setUpdateStatus('Не удалось проверить релизы (проверьте интернет)');
     } else {
-      setUpdateStatus('У вас последняя версия');
+      setUpdateStatus(`У вас последняя версия (${APP_DISPLAY_VERSION})`);
     }
     setCheckingUpdate(false);
-    window.setTimeout(() => setUpdateStatus(''), 3500);
   };
 
   return (
@@ -448,14 +477,23 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
           className="hidden"
         />
 
+        <input
+          type="password"
+          autoComplete="new-password"
+          value={backupPassword}
+          onChange={(e) => setBackupPassword(e.target.value)}
+          placeholder="Пароль для шифрования копии (рекомендуется)"
+          className="min-h-[42px] w-full rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+        />
+
         <div className="flex flex-wrap items-center gap-2.5 pt-1">
           <button
             type="button"
-            onClick={handleExportBackup}
+            onClick={() => void handleExportBackup()}
             className="inline-flex min-h-[42px] items-center gap-2 rounded-full bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-600 whitespace-nowrap"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>Экспорт копии</span>
+            <span>{backupPassword.trim() ? 'Экспорт с паролем' : 'Экспорт копии'}</span>
           </button>
           <button
             type="button"
@@ -571,7 +609,29 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
         </div>
 
         {updateStatus && (
-          <p className="text-xs text-teal-700 dark:text-teal-400">{updateStatus}</p>
+          <p className="text-xs font-medium text-teal-700 dark:text-teal-400">{updateStatus}</p>
+        )}
+
+        {availableRelease && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl bg-teal-50 p-3 dark:bg-teal-950/45">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-teal-900 dark:text-teal-200">
+                Новая версия v{availableRelease.version}
+              </p>
+              <p className="text-[11px] text-teal-700 dark:text-teal-300/90">
+                {availableRelease.apkUrl ? 'Готов APK-файл для установки поверх старого' : 'Откройте страницу релиза GitHub'}
+              </p>
+            </div>
+            <a
+              href={availableRelease.apkUrl || availableRelease.releaseUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-full bg-teal-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-teal-600 whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>{availableRelease.apkUrl ? 'Скачать APK' : 'Открыть релиз'}</span>
+            </a>
+          </div>
         )}
       </div>
     </div>

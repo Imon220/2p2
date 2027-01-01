@@ -1201,8 +1201,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
             <div className="mt-4 space-y-3 rounded-2xl bg-slate-50 p-3.5 text-sm dark:bg-slate-800/70">
               <div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">Отпечаток ключа</p>
-                <p className="font-mono text-xs font-medium text-teal-700 dark:text-teal-400">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">Отпечаток ключа</p>
+                  {contact.verified ? (
+                    <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-emerald-600 dark:text-emerald-400">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      <span>ECDSA подтверждён</span>
+                    </span>
+                  ) : (
+                    <span className="text-[10.5px] text-amber-600 dark:text-amber-400">
+                      Ожидает обновления ключа
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 break-all font-mono text-xs font-medium text-teal-700 dark:text-teal-400">
                   {contact.fingerprint}
                 </p>
               </div>

@@ -22,7 +22,7 @@ export type RelaySignal =
   | { t: 'offer'; from: string; to: string; sdp: string; ice: string[]; ts: number; restart?: boolean; bootId?: string }
   | { t: 'answer'; from: string; to: string; sdp: string; ice: string[]; ts: number; bootId?: string }
   | { t: 'ice'; from: string; to: string; cand: RTCIceCandidateInit; ts: number }
-  | { t: 'msg'; from: string; to: string; id: string; text: string; name: string; words: string; ts: number; replyTo?: ReplyQuote }
+  | { t: 'msg'; from: string; to: string; id: string; text: string; name: string; words: string; ts: number; replyTo?: ReplyQuote; pub?: JsonWebKey; sig?: string }
   | { t: 'msg-ack'; from: string; to: string; id: string; ts: number };
 
 interface DerivedRoom {

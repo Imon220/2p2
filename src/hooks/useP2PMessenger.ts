@@ -21,8 +21,13 @@ import {
   decodeInvitePayload,
   encodeHandshakePayload,
   encodeInvitePayload,
+  extractDtlsFingerprint,
   generateIdentity,
   generateSharedSecretHex,
+  publicKeysMatch,
+  signPayload,
+  verifyFingerprintMatchesPublicKey,
+  verifyPayloadSignature,
 } from '../utils/cryptoIdentity';
 import {
   DEFAULT_NOSTR_RELAYS,
@@ -61,7 +66,7 @@ const DEFAULT_RELAY_CONFIG: RelayConfig = {
 };
 
 type DataPacket =
-  | { type: 'hello'; fp: string; name: string; words: string; bootId?: string }
+  | { type: 'hello'; fp: string; name: string; words: string; bootId?: string; pub?: JsonWebKey; sig?: string }
   | { type: 'ping'; ts: number }
   | { type: 'pong'; ts: number }
   | { type: 'msg'; id: string; text: string; ts: number; replyTo?: ReplyQuote }
@@ -93,6 +98,7 @@ interface IncomingTransfer {
   size: number;
   totalChunks: number;
   receivedChunks: number;
+  receivedBytes: number;
   chunks: Array<Uint8Array | undefined>;
   ts: number;
   durationSec?: number;
@@ -507,22 +513,35 @@ export function useP2PMessenger() {
       lastMsg?: string,
       ts?: number,
       incrementUnread = false,
-      relaySecret?: string
+      relaySecret?: string,
+      opts?: { allowSecretUpdate?: boolean; publicKeyJwk?: JsonWebKey; verified?: boolean }
     ) => {
       setContacts((prev) => {
         const existing = prev.find((c) => c.id === fp);
         if (existing) {
+          const canUpdateSecret = Boolean(
+            relaySecret && (!existing.relaySecret || opts?.allowSecretUpdate)
+          );
+          const nextPubKey =
+            existing.publicKeyJwk
+              ? existing.publicKeyJwk
+              : opts?.publicKeyJwk;
           return prev
             .map((c) =>
               c.id === fp
                 ? {
                     ...c,
                     displayName: c.nameLocked ? c.displayName : name || c.displayName,
-                    safetyWords: words || c.safetyWords,
+                    safetyWords:
+                      c.verified && !opts?.verified
+                        ? c.safetyWords
+                        : words || c.safetyWords,
+                    publicKeyJwk: nextPubKey,
+                    verified: c.verified || opts?.verified || undefined,
                     lastMessage: lastMsg ?? c.lastMessage,
                     lastTimestamp: ts ?? c.lastTimestamp,
                     unreadCount: incrementUnread ? c.unreadCount + 1 : c.unreadCount,
-                    relaySecret: relaySecret || c.relaySecret,
+                    relaySecret: canUpdateSecret ? relaySecret : c.relaySecret,
                   }
                 : c
             )
@@ -533,6 +552,8 @@ export function useP2PMessenger() {
           fingerprint: fp,
           safetyWords: words,
           displayName: name || fp,
+          publicKeyJwk: opts?.publicKeyJwk,
+          verified: opts?.verified,
           lastMessage: lastMsg,
           lastTimestamp: ts,
           unreadCount: incrementUnread ? 1 : 0,
@@ -723,6 +744,7 @@ export function useP2PMessenger() {
     const pending = list.filter((m) => m.sender === 'me' && m.kind !== 'call-log' && m.status === 'sending');
     if (pending.length === 0) return;
 
+    const sentIds = new Set<string>();
     pending.forEach((m) => {
       const pkt: DataPacket = {
         type: 'msg',
@@ -733,17 +755,18 @@ export function useP2PMessenger() {
       };
       try {
         dc.send(JSON.stringify(pkt));
+        sentIds.add(m.id);
       } catch {
-        // ignore send errors
+        // Keep status as 'sending' so message retries on next reconnect
       }
     });
 
-    const pendingIds = new Set(pending.map((m) => m.id));
+    if (sentIds.size === 0) return;
     setMessagesByContact((prev) => {
       const current = prev[contactId] || [];
       return {
         ...prev,
-        [contactId]: current.map((m) => (pendingIds.has(m.id) ? { ...m, status: 'sent' } : m)),
+        [contactId]: current.map((m) => (sentIds.has(m.id) ? { ...m, status: 'sent' } : m)),
       };
     });
   }, []);
@@ -813,14 +836,29 @@ export function useP2PMessenger() {
         startKeepalive();
         const me = identityRef.current;
         if (me) {
-          const hello: DataPacket = {
-            type: 'hello',
-            fp: me.fingerprint,
-            name: me.displayName,
-            words: me.safetyWords,
-            bootId: bootIdRef.current,
-          };
-          dc.send(JSON.stringify(hello));
+          const localDtls = extractDtlsFingerprint(session.pc.localDescription?.sdp);
+          const remoteDtls = extractDtlsFingerprint(session.pc.remoteDescription?.sdp);
+          const bootId = bootIdRef.current;
+          const payloadStr = `klyuch-hello-v2|${me.fingerprint}|${me.displayName}|${localDtls}|${remoteDtls}|${bootId}`;
+          void signPayload(me.privateKeyJwk, payloadStr)
+            .catch(() => '')
+            .then((sig) => {
+              if (dc.readyState !== 'open') return;
+              const hello: DataPacket = {
+                type: 'hello',
+                fp: me.fingerprint,
+                name: me.displayName,
+                words: me.safetyWords,
+                bootId,
+                pub: me.publicKeyJwk,
+                ...(sig ? { sig } : {}),
+              };
+              try {
+                dc.send(JSON.stringify(hello));
+              } catch {
+                // ignore
+              }
+            });
         }
         if (session.contactId) {
           clearDisconnectTimer(session.contactId);
@@ -869,6 +907,56 @@ export function useP2PMessenger() {
           }
 
           if (packet.type === 'hello') {
+            // Prevent identity swapping inside an already-bound session
+            if (session.contactId && packet.fp !== session.contactId) {
+              try {
+                session.pc.close();
+              } catch {
+                // ignore
+              }
+              return;
+            }
+
+            const existingContact = contactsRef.current.find((c) => c.id === packet.fp);
+            let verified = false;
+            let derivedWords = existingContact?.safetyWords || packet.words;
+            let verifiedPubKey: JsonWebKey | undefined;
+
+            if (packet.pub) {
+              try {
+                const fpCheck = await verifyFingerprintMatchesPublicKey(packet.pub, packet.fp);
+                if (!fpCheck.ok) {
+                  // Reject forged fingerprint mismatch
+                  session.pc.close();
+                  return;
+                }
+                if (
+                  existingContact?.publicKeyJwk &&
+                  !publicKeysMatch(existingContact.publicKeyJwk, packet.pub)
+                ) {
+                  // Reject key change / impersonation attempt
+                  session.pc.close();
+                  return;
+                }
+                if (packet.sig) {
+                  const localDtls = extractDtlsFingerprint(session.pc.localDescription?.sdp);
+                  const remoteDtls = extractDtlsFingerprint(session.pc.remoteDescription?.sdp);
+                  const signedStr = `klyuch-hello-v2|${packet.fp}|${packet.name}|${remoteDtls}|${localDtls}|${packet.bootId || ''}`;
+                  const sigOk = await verifyPayloadSignature(packet.pub, signedStr, packet.sig);
+                  if (!sigOk) {
+                    session.pc.close();
+                    return;
+                  }
+                  verified = true;
+                }
+                derivedWords = fpCheck.safetyWords;
+                verifiedPubKey = packet.pub;
+              } catch {
+                session.pc.close();
+                return;
+              }
+            }
+
             clearHandshakeTimer();
             clearDisconnectTimer(packet.fp);
             clearConnectTimer(packet.fp);
@@ -880,7 +968,16 @@ export function useP2PMessenger() {
             if (pendingOfferSessionRef.current === session) {
               pendingOfferSessionRef.current = null;
             }
-            upsertContact(packet.fp, packet.name, packet.words);
+            upsertContact(
+              packet.fp,
+              packet.name,
+              derivedWords,
+              undefined,
+              undefined,
+              false,
+              undefined,
+              { publicKeyJwk: verifiedPubKey, verified }
+            );
             setConnectionStatuses((prev) => ({ ...prev, [packet.fp]: 'connected' }));
             setContactPhases((prev) => ({ ...prev, [packet.fp]: 'connected' }));
             setLastPeerSeenAt((prev) => ({ ...prev, [packet.fp]: Date.now() }));
@@ -923,6 +1020,27 @@ export function useP2PMessenger() {
           }
 
           if (packet.type === 'file-start') {
+            if (
+              typeof packet.size !== 'number' ||
+              !Number.isFinite(packet.size) ||
+              packet.size < 0 ||
+              packet.size > MAX_FILE_SIZE_BYTES ||
+              typeof packet.totalChunks !== 'number' ||
+              !Number.isInteger(packet.totalChunks) ||
+              packet.totalChunks < 1
+            ) {
+              return;
+            }
+            const maxChunks = Math.min(
+              Math.ceil(MAX_FILE_SIZE_BYTES / 4096) + 16,
+              Math.ceil(Math.max(1, packet.size) / 1024) + 16
+            );
+            if (packet.totalChunks > maxChunks || incomingTransfersRef.current.size >= 4) {
+              return;
+            }
+            if (incomingTransfersRef.current.has(packet.id)) {
+              return;
+            }
             const transfer: IncomingTransfer = {
               contactId: cid,
               id: packet.id,
@@ -930,9 +1048,10 @@ export function useP2PMessenger() {
               name: packet.name,
               mime: packet.mime,
               size: packet.size,
-              totalChunks: Math.max(1, packet.totalChunks),
+              totalChunks: packet.totalChunks,
               receivedChunks: 0,
-              chunks: new Array(Math.max(1, packet.totalChunks)),
+              receivedBytes: 0,
+              chunks: new Array(packet.totalChunks),
               ts: packet.ts,
               durationSec: packet.durationSec,
             };
@@ -969,10 +1088,28 @@ export function useP2PMessenger() {
           if (packet.type === 'file-chunk') {
             session.lastPongAt = Date.now();
             const transfer = incomingTransfersRef.current.get(packet.id);
-            if (!transfer) return;
+            if (!transfer || transfer.contactId !== cid) return;
+            if (
+              !Number.isInteger(packet.index) ||
+              packet.index < 0 ||
+              packet.index >= transfer.totalChunks ||
+              typeof packet.data !== 'string' ||
+              packet.data.length > 32_000
+            ) {
+              return;
+            }
             if (transfer.chunks[packet.index] === undefined) {
-              transfer.chunks[packet.index] = base64ToUint8Array(packet.data);
+              const decoded = base64ToUint8Array(packet.data);
+              if (
+                transfer.receivedBytes + decoded.byteLength > transfer.size + 4096 ||
+                transfer.receivedBytes + decoded.byteLength > MAX_FILE_SIZE_BYTES
+              ) {
+                incomingTransfersRef.current.delete(packet.id);
+                return;
+              }
+              transfer.chunks[packet.index] = decoded;
               transfer.receivedChunks += 1;
+              transfer.receivedBytes += decoded.byteLength;
             }
             const pct = Math.min(99, Math.round((transfer.receivedChunks / transfer.totalChunks) * 100));
             if (transfer.receivedChunks === 1 || pct % 10 === 0 || transfer.receivedChunks === transfer.totalChunks) {
@@ -990,13 +1127,21 @@ export function useP2PMessenger() {
           if (packet.type === 'file-end') {
             session.lastPongAt = Date.now();
             const transfer = incomingTransfersRef.current.get(packet.id);
-            if (!transfer) return;
+            if (!transfer || transfer.contactId !== cid) return;
             incomingTransfersRef.current.delete(packet.id);
+
+            if (
+              transfer.receivedChunks !== transfer.totalChunks ||
+              transfer.receivedBytes > transfer.size + 4096 ||
+              transfer.receivedBytes > MAX_FILE_SIZE_BYTES
+            ) {
+              return;
+            }
 
             const parts: BlobPart[] = [];
             for (let i = 0; i < transfer.totalChunks; i++) {
               const arr = transfer.chunks[i];
-              if (!arr) continue;
+              if (!arr) return;
               parts.push(arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength) as ArrayBuffer);
             }
             const blob = new Blob(parts, { type: transfer.mime || 'application/octet-stream' });
@@ -1350,7 +1495,16 @@ export function useP2PMessenger() {
         const pc = new RTCPeerConnection(getIceConfig(networkMode, turnConfig));
         const session = wirePeerConnection(pc, offerData.fp, sharedSecret);
         sessionsRef.current.set(offerData.fp, session);
-        upsertContact(offerData.fp, offerData.name, offerData.words, undefined, undefined, false, sharedSecret);
+        upsertContact(
+          offerData.fp,
+          offerData.name,
+          offerData.words,
+          undefined,
+          undefined,
+          false,
+          sharedSecret,
+          { allowSecretUpdate: true }
+        );
         setConnectionStatuses((prev) => ({ ...prev, [offerData.fp]: 'connecting' }));
 
         pc.ondatachannel = (ev) => {
@@ -1408,7 +1562,16 @@ export function useP2PMessenger() {
         session.contactId = answerData.fp;
         session.relaySecret = sharedSecret;
         sessionsRef.current.set(answerData.fp, session);
-        upsertContact(answerData.fp, answerData.name, answerData.words, undefined, undefined, false, sharedSecret);
+        upsertContact(
+          answerData.fp,
+          answerData.name,
+          answerData.words,
+          undefined,
+          undefined,
+          false,
+          sharedSecret,
+          { allowSecretUpdate: true }
+        );
         setConnectionStatuses((prev) => ({ ...prev, [answerData.fp]: 'connecting' }));
 
         await session.pc.setRemoteDescription({ type: 'answer', sdp: answerData.sdp });
@@ -1469,7 +1632,16 @@ export function useP2PMessenger() {
         if (invite.fp === me.fingerprint) {
           throw new Error('Вы отсканировали свой собственный QR-код.');
         }
-        upsertContact(invite.fp, invite.name, invite.words, undefined, undefined, false, invite.secret);
+        upsertContact(
+          invite.fp,
+          invite.name,
+          invite.words,
+          undefined,
+          undefined,
+          false,
+          invite.secret,
+          { allowSecretUpdate: true }
+        );
         setConnectionStatuses((prev) => ({ ...prev, [invite.fp]: 'connecting' }));
         scheduleConnectTimeout(invite.fp, 15000);
         setHandshakeStage('idle');
@@ -1664,14 +1836,60 @@ export function useP2PMessenger() {
       if (!me || signal.from === me.fingerprint) return;
 
       const peerFp = signal.from;
+      // Block cross-room spoofing: a peer in Room B must never claim to be a contact from Room A
+      const knownForRoom = contactsRef.current.find((c) => c.id === peerFp);
+      if (
+        knownForRoom?.relaySecret &&
+        knownForRoom.relaySecret !== relaySecret &&
+        relaySecret !== pendingInviteSecretRef.current
+      ) {
+        return;
+      }
+
       let existingSession = sessionsRef.current.get(peerFp);
       let isAlreadyOpen = existingSession?.dc?.readyState === 'open';
 
       if (signal.t === 'msg') {
         if (signal.to !== me.fingerprint) return;
+        let verifiedPub: JsonWebKey | undefined;
+        let derivedWords = knownForRoom?.safetyWords || signal.words;
+        let verified = false;
+
+        if (signal.pub) {
+          try {
+            const fpCheck = await verifyFingerprintMatchesPublicKey(signal.pub, peerFp);
+            if (!fpCheck.ok) return;
+            if (
+              knownForRoom?.publicKeyJwk &&
+              !publicKeysMatch(knownForRoom.publicKeyJwk, signal.pub)
+            ) {
+              return;
+            }
+            if (signal.sig) {
+              const signedStr = `klyuch-msg-v2|${peerFp}|${signal.to}|${signal.id}|${signal.ts}|${signal.text}`;
+              const sigOk = await verifyPayloadSignature(signal.pub, signedStr, signal.sig);
+              if (!sigOk) return;
+              verified = true;
+            }
+            verifiedPub = signal.pub;
+            derivedWords = fpCheck.safetyWords;
+          } catch {
+            return;
+          }
+        }
+
         const alreadyExists = (messagesRef.current[peerFp] || []).some((m) => m.id === signal.id);
         if (!alreadyExists) {
-          upsertContact(peerFp, signal.name, signal.words, undefined, undefined, false, relaySecret);
+          upsertContact(
+            peerFp,
+            signal.name,
+            derivedWords,
+            undefined,
+            undefined,
+            false,
+            relaySecret,
+            { publicKeyJwk: verifiedPub, verified }
+          );
           const isRecent = Date.now() - signal.ts < 2 * 60 * 1000;
           if (isRecent) playMessageChime();
           if (document.visibilityState !== 'visible' || !document.hasFocus()) {
@@ -2163,18 +2381,24 @@ export function useP2PMessenger() {
         relayConfigRef.current.enabled &&
         nostrRef.current
       ) {
-        void nostrRef.current
-          .publishMailbox(contact.relaySecret, {
-            t: 'msg',
-            from: me.fingerprint,
-            to: contactId,
-            id,
-            text: clean,
-            name: me.displayName,
-            words: me.safetyWords,
-            ts,
-            ...(replyTo ? { replyTo } : {}),
-          })
+        const signedStr = `klyuch-msg-v2|${me.fingerprint}|${contactId}|${id}|${ts}|${clean}`;
+        void signPayload(me.privateKeyJwk, signedStr)
+          .catch(() => '')
+          .then((sig) =>
+            nostrRef.current?.publishMailbox(contact.relaySecret!, {
+              t: 'msg',
+              from: me.fingerprint,
+              to: contactId,
+              id,
+              text: clean,
+              name: me.displayName,
+              words: me.safetyWords,
+              ts,
+              pub: me.publicKeyJwk,
+              ...(sig ? { sig } : {}),
+              ...(replyTo ? { replyTo } : {}),
+            })
+          )
           .then((ok) => {
             if (!ok) return;
             setMessagesByContact((prev) => {
@@ -2420,17 +2644,30 @@ export function useP2PMessenger() {
 
     sessionsRef.current.forEach((session) => {
       if (session.dc?.readyState === 'open') {
-        try {
-          const hello: DataPacket = {
-            type: 'hello',
-            fp: updated.fingerprint,
-            name: updated.displayName,
-            words: updated.safetyWords,
-          };
-          session.dc.send(JSON.stringify(hello));
-        } catch {
-          // ignore
-        }
+        const dc = session.dc;
+        const localDtls = extractDtlsFingerprint(session.pc.localDescription?.sdp);
+        const remoteDtls = extractDtlsFingerprint(session.pc.remoteDescription?.sdp);
+        const bootId = bootIdRef.current;
+        const payloadStr = `klyuch-hello-v2|${updated.fingerprint}|${updated.displayName}|${localDtls}|${remoteDtls}|${bootId}`;
+        void signPayload(updated.privateKeyJwk, payloadStr)
+          .catch(() => '')
+          .then((sig) => {
+            if (dc.readyState !== 'open') return;
+            try {
+              const hello: DataPacket = {
+                type: 'hello',
+                fp: updated.fingerprint,
+                name: updated.displayName,
+                words: updated.safetyWords,
+                bootId,
+                pub: updated.publicKeyJwk,
+                ...(sig ? { sig } : {}),
+              };
+              dc.send(JSON.stringify(hello));
+            } catch {
+              // ignore
+            }
+          });
       }
     });
 

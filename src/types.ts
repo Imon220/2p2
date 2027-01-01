@@ -49,6 +49,8 @@ export interface Contact {
   fingerprint: string;
   safetyWords: string;
   displayName: string;
+  publicKeyJwk?: JsonWebKey;
+  verified?: boolean;
   nameLocked?: boolean;
   relaySecret?: string;
   lastMessage?: string;

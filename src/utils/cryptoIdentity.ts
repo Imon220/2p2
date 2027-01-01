@@ -1,71 +1,45 @@
 import type { HandshakePayload, Identity } from '../types';
 
+// 256 distinct Russian words (8 bits per word -> 6 words = 48 bits of local verification entropy)
 const SAFETY_WORDS = [
   'кедр', 'маяк', 'парус', 'иней', 'берег', 'волна', 'север', 'кварц',
   'янтарь', 'сокол', 'ветер', 'ручей', 'атлас', 'гранит', 'остров', 'компас',
   'небо', 'рассвет', 'хвоя', 'прилив', 'шторм', 'камень', 'орбита', 'горизонт',
   'зенит', 'исток', 'кристалл', 'эхо', 'мост', 'тропа', 'лагуна', 'искра',
+  'алмаз', 'арка', 'байкал', 'бархат', 'башня', 'белка', 'беркут', 'бирюза',
+  'бобр', 'бор', 'бриз', 'бухта', 'быль', 'валун', 'весна', 'вишня',
+  'вихрь', 'влага', 'ворон', 'восход', 'вулкан', 'вьюга', 'гавань', 'галька',
+  'гамма', 'гвоздика', 'глина', 'гнездо', 'горн', 'град', 'графит', 'грот',
+  'груша', 'далина', 'даль', 'дельта', 'дождь', 'долина', 'дон', 'дуб',
+  'дюна', 'ель', 'енот', 'жасмин', 'жемчуг', 'журавль', 'закат', 'залив',
+  'замок', 'заря', 'звезда', 'зерно', 'зола', 'зонт', 'ива', 'игла',
+  'изумруд', 'ирис', 'калина', 'камыш', 'каньон', 'капля', 'карась', 'карниз',
+  'каштан', 'клевер', 'клён', 'клинок', 'ключ', 'ковар', 'ковер', 'комета',
+  'конь', 'коралл', 'кора', 'корень', 'коршун', 'костер', 'кратер', 'кремень',
+  'крона', 'купол', 'курган', 'куст', 'лавина', 'ладонь', 'лайнер', 'ландыш',
+  'ласточка', 'лебедь', 'легенда', 'ледник', 'лес', 'ливень', 'лилия', 'лимон',
+  'липа', 'лист', 'лодка', 'лоза', 'лотос', 'луг', 'луна', 'луч',
+  'магнолия', 'мачта', 'медуза', 'мел', 'мелодия', 'метель', 'мираж', 'молния',
+  'море', 'мох', 'мрамор', 'муссон', 'мята', 'навес', 'нефрит', 'нива',
+  'нить', 'нота', 'облако', 'оазис', 'огонь', 'океан', 'ольха', 'опал',
+  'орел', 'орех', 'осень', 'осина', 'отлив', 'палитра', 'пальма', 'папоротник',
+  'пепел', 'перо', 'персик', 'песок', 'пихта', 'пламя', 'плато', 'плес',
+  'плющ', 'победа', 'полет', 'поляна', 'порог', 'поток', 'праздник', 'простор',
+  'пруд', 'птица', 'путь', 'радуга', 'равнина', 'ракета', 'река', 'рисунок',
+  'родник', 'роза', 'роса', 'роща', 'рубин', 'руда', 'рысь', 'рябина',
+  'сакура', 'салют', 'сапфир', 'свеча', 'свод', 'секунда', 'сирень', 'скала',
+  'скворец', 'скрипка', 'сланец', 'слива', 'смерч', 'снег', 'сова', 'солнце',
+  'соната', 'сосна', 'сплав', 'сталь', 'степь', 'стих', 'стрела', 'струна',
+  'сумерки', 'сфера', 'тайга', 'танец', 'тень', 'тишина', 'тополь', 'туман',
+  'тундра', 'тюльпан', 'узор', 'уран', 'утес', 'утро', 'факел', 'фиалка',
+  'флаг', 'флот', 'форель', 'холм', 'холод', 'хрусталь', 'цветок', 'цикламен',
+  'чайка', 'черемха', 'шалфей', 'шелест', 'шишка', 'яблоня', 'ягода', 'якорь',
 ];
 
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
     .join('');
-}
-
-export function deriveSafetyWords(hashBytes: Uint8Array): string {
-  const words = [0, 1, 2, 3].map((idx) => SAFETY_WORDS[hashBytes[idx] % SAFETY_WORDS.length]);
-  return words.join(' · ');
-}
-
-export function formatFingerprint(hashBytes: Uint8Array): string {
-  const hex = bytesToHex(hashBytes.slice(0, 6));
-  return `KL-${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}`;
-}
-
-async function computeSha256(input: string): Promise<Uint8Array> {
-  const data = new TextEncoder().encode(input);
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const digest = await crypto.subtle.digest('SHA-256', data);
-    return new Uint8Array(digest);
-  }
-  const fallback = new Uint8Array(32);
-  for (let i = 0; i < data.length; i++) {
-    fallback[i % 32] = (fallback[i % 32] * 31 + data[i]) & 0xff;
-  }
-  return fallback;
-}
-
-export async function generateIdentity(displayName = 'Мой телефон'): Promise<Identity> {
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const keyPair = await crypto.subtle.generateKey(
-      { name: 'ECDSA', namedCurve: 'P-256' },
-      true,
-      ['sign', 'verify']
-    );
-    const publicKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
-    const privateKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.privateKey);
-    const hash = await computeSha256(JSON.stringify({ x: publicKeyJwk.x, y: publicKeyJwk.y }));
-    return {
-      fingerprint: formatFingerprint(hash),
-      safetyWords: deriveSafetyWords(hash),
-      displayName,
-      publicKeyJwk,
-      privateKeyJwk,
-      createdAt: Date.now(),
-    };
-  }
-
-  const randomBytes = new Uint8Array(32);
-  crypto.getRandomValues(randomBytes);
-  return {
-    fingerprint: formatFingerprint(randomBytes),
-    safetyWords: deriveSafetyWords(randomBytes),
-    displayName,
-    publicKeyJwk: { kty: 'EC', crv: 'P-256', x: bytesToHex(randomBytes.slice(0, 16)) },
-    privateKeyJwk: { kty: 'EC', crv: 'P-256', d: bytesToHex(randomBytes.slice(16, 32)) },
-    createdAt: Date.now(),
-  };
 }
 
 function uint8ToBase64Url(bytes: Uint8Array): string {
@@ -84,6 +58,154 @@ function base64UrlToUint8(str: string): Uint8Array {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+function ensureSubtleCrypto(): SubtleCrypto {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error(
+      'Устройство не поддерживает защищённый Web Crypto API (нужен HTTPS или современный WebView).'
+    );
+  }
+  return crypto.subtle;
+}
+
+export function deriveSafetyWords(hashBytes: Uint8Array): string {
+  const words = [0, 1, 2, 3, 4, 5].map((idx) => SAFETY_WORDS[hashBytes[idx] % SAFETY_WORDS.length]);
+  return words.join(' · ');
+}
+
+export function formatFingerprint(hashBytes: Uint8Array): string {
+  // 128-bit fingerprint (16 bytes -> 32 hex chars in groups of 4)
+  const hex = bytesToHex(hashBytes.slice(0, 16));
+  const groups: string[] = [];
+  for (let i = 0; i < hex.length; i += 4) {
+    groups.push(hex.slice(i, i + 4));
+  }
+  return `KL-${groups.join('-')}`;
+}
+
+export function canonicalPublicKeyJson(jwk: JsonWebKey): string {
+  if (!jwk || jwk.kty !== 'EC' || jwk.crv !== 'P-256' || !jwk.x || !jwk.y) {
+    throw new Error('Некорректный публичный ключ ECDSA P-256.');
+  }
+  return JSON.stringify({ crv: 'P-256', kty: 'EC', x: jwk.x, y: jwk.y });
+}
+
+export function publicKeysMatch(a?: JsonWebKey, b?: JsonWebKey): boolean {
+  if (!a || !b) return false;
+  return a.kty === b.kty && a.crv === b.crv && a.x === b.x && a.y === b.y;
+}
+
+async function computeSha256(input: string): Promise<Uint8Array> {
+  const subtle = ensureSubtleCrypto();
+  const data = new TextEncoder().encode(input);
+  const digest = await subtle.digest('SHA-256', data);
+  return new Uint8Array(digest);
+}
+
+export async function computeIdentityFromPublicKey(
+  publicKeyJwk: JsonWebKey
+): Promise<{ fingerprint: string; safetyWords: string }> {
+  const canonical = canonicalPublicKeyJson(publicKeyJwk);
+  const hash = await computeSha256(canonical);
+  return {
+    fingerprint: formatFingerprint(hash),
+    safetyWords: deriveSafetyWords(hash),
+  };
+}
+
+export async function verifyFingerprintMatchesPublicKey(
+  publicKeyJwk: JsonWebKey,
+  claimedFingerprint: string
+): Promise<{ ok: boolean; safetyWords: string }> {
+  try {
+    const canonical = canonicalPublicKeyJson(publicKeyJwk);
+    const hash = await computeSha256(canonical);
+    const modernFp = formatFingerprint(hash);
+    if (claimedFingerprint === modernFp) {
+      return { ok: true, safetyWords: deriveSafetyWords(hash) };
+    }
+    // Backward compatibility for existing v2.0-v2.2 identities created before 128-bit upgrade
+    const legacyHash = await computeSha256(
+      JSON.stringify({ x: publicKeyJwk.x, y: publicKeyJwk.y })
+    );
+    const legacyHex = bytesToHex(legacyHash.slice(0, 6));
+    const legacyFp = `KL-${legacyHex.slice(0, 4)}-${legacyHex.slice(4, 8)}-${legacyHex.slice(8, 12)}`;
+    if (claimedFingerprint === legacyFp) {
+      return { ok: true, safetyWords: deriveSafetyWords(hash) };
+    }
+    return { ok: false, safetyWords: '' };
+  } catch {
+    return { ok: false, safetyWords: '' };
+  }
+}
+
+export async function generateIdentity(displayName = 'Мой телефон'): Promise<Identity> {
+  const subtle = ensureSubtleCrypto();
+  const keyPair = await subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify']
+  );
+  const publicKeyJwk = await subtle.exportKey('jwk', keyPair.publicKey);
+  const privateKeyJwk = await subtle.exportKey('jwk', keyPair.privateKey);
+  const { fingerprint, safetyWords } = await computeIdentityFromPublicKey(publicKeyJwk);
+  return {
+    fingerprint,
+    safetyWords,
+    displayName,
+    publicKeyJwk,
+    privateKeyJwk,
+    createdAt: Date.now(),
+  };
+}
+
+export function extractDtlsFingerprint(sdp?: string): string {
+  if (!sdp) return '';
+  const match = sdp.match(/a=fingerprint:([^\r\n]+)/i);
+  return match ? match[1].trim().toLowerCase() : '';
+}
+
+export async function signPayload(privateKeyJwk: JsonWebKey, message: string): Promise<string> {
+  const subtle = ensureSubtleCrypto();
+  const privKey = await subtle.importKey(
+    'jwk',
+    privateKeyJwk,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign']
+  );
+  const data = new TextEncoder().encode(message);
+  const sig = await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privKey, data);
+  return uint8ToBase64Url(new Uint8Array(sig));
+}
+
+export async function verifyPayloadSignature(
+  publicKeyJwk: JsonWebKey,
+  message: string,
+  sigBase64Url: string
+): Promise<boolean> {
+  try {
+    canonicalPublicKeyJson(publicKeyJwk);
+    const subtle = ensureSubtleCrypto();
+    const pubKey = await subtle.importKey(
+      'jwk',
+      { kty: 'EC', crv: 'P-256', x: publicKeyJwk.x, y: publicKeyJwk.y, ext: true },
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify']
+    );
+    const data = new TextEncoder().encode(message);
+    const sig = base64UrlToUint8(sigBase64Url);
+    return await subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      pubKey,
+      sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength) as ArrayBuffer,
+      data
+    );
+  } catch {
+    return false;
+  }
 }
 
 export async function encodeHandshakePayload(payload: HandshakePayload): Promise<string> {
@@ -185,4 +307,103 @@ export function decodeInvitePayload(token: string): {
     throw new Error('Повреждённые данные ключа контакта.');
   }
   return parsed;
+}
+
+interface EncryptedBackupEnvelope {
+  app: 'klyuch-p2p';
+  encrypted: true;
+  backupVersion: 2;
+  kdf: 'PBKDF2-SHA256';
+  iter: number;
+  salt: string;
+  iv: string;
+  data: string;
+}
+
+export function isEncryptedBackup(rawJson: string): boolean {
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<EncryptedBackupEnvelope>;
+    return parsed?.app === 'klyuch-p2p' && parsed?.encrypted === true && Boolean(parsed.data);
+  } catch {
+    return false;
+  }
+}
+
+async function deriveBackupAesKey(
+  password: string,
+  salt: Uint8Array,
+  iterations: number
+): Promise<CryptoKey> {
+  const subtle = ensureSubtleCrypto();
+  const baseKey = await subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  return subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: salt.buffer.slice(salt.byteOffset, salt.byteOffset + salt.byteLength) as ArrayBuffer,
+      iterations,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+export async function encryptBackupJson(plainJson: string, password: string): Promise<string> {
+  const subtle = ensureSubtleCrypto();
+  const iter = 150_000;
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aesKey = await deriveBackupAesKey(password, salt, iter);
+  const cipher = await subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    aesKey,
+    new TextEncoder().encode(plainJson)
+  );
+  const envelope: EncryptedBackupEnvelope = {
+    app: 'klyuch-p2p',
+    encrypted: true,
+    backupVersion: 2,
+    kdf: 'PBKDF2-SHA256',
+    iter,
+    salt: uint8ToBase64Url(salt),
+    iv: uint8ToBase64Url(iv),
+    data: uint8ToBase64Url(new Uint8Array(cipher)),
+  };
+  return JSON.stringify(envelope, null, 2);
+}
+
+export async function decryptBackupJson(rawJson: string, password: string): Promise<string> {
+  if (!password) {
+    throw new Error('Введите пароль для расшифровки резервной копии.');
+  }
+  const subtle = ensureSubtleCrypto();
+  const parsed = JSON.parse(rawJson) as Partial<EncryptedBackupEnvelope>;
+  if (!parsed.salt || !parsed.iv || !parsed.data || !parsed.iter) {
+    throw new Error('Повреждённый файл зашифрованной резервной копии.');
+  }
+  const salt = base64UrlToUint8(parsed.salt);
+  const iv = base64UrlToUint8(parsed.iv);
+  const cipherBytes = base64UrlToUint8(parsed.data);
+  const aesKey = await deriveBackupAesKey(password, salt, parsed.iter);
+  try {
+    const plain = await subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: iv.buffer.slice(iv.byteOffset, iv.byteOffset + iv.byteLength) as ArrayBuffer,
+      },
+      aesKey,
+      cipherBytes.buffer.slice(cipherBytes.byteOffset, cipherBytes.byteOffset + cipherBytes.byteLength) as ArrayBuffer
+    );
+    return new TextDecoder().decode(plain);
+  } catch {
+    throw new Error('Неверный пароль или повреждённая резервная копия.');
+  }
 }

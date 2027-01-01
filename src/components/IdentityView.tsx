@@ -71,7 +71,7 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   onImportBackup,
   onClearRouteMemory,
 }) => {
-  const [nameInput, setNameInput] = useState(identity.displayName);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
   const [savedName, setSavedName] = useState(false);
   const [copiedFp, setCopiedFp] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -93,7 +93,10 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
   const isStandalone = isRunningAsStandalone();
 
   useEffect(() => {
-    setNameInput(identity.displayName);
+    const el = nameInputRef.current;
+    if (el && document.activeElement !== el) {
+      el.value = identity.displayName;
+    }
   }, [identity.displayName]);
 
   useEffect(() => {
@@ -106,9 +109,15 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
 
   const handleSaveName = (e: React.FormEvent) => {
     e.preventDefault();
-    onUpdateName(nameInput);
+    const rawValue = nameInputRef.current?.value ?? identity.displayName;
+    const trimmed = rawValue.trim().slice(0, 32) || 'Мой телефон';
+    onUpdateName(trimmed);
+    if (nameInputRef.current) {
+      nameInputRef.current.value = trimmed;
+      nameInputRef.current.blur();
+    }
     setSavedName(true);
-    window.setTimeout(() => setSavedName(false), 1600);
+    window.setTimeout(() => setSavedName(false), 2000);
   };
 
   const handleSaveTurn = (e: React.FormEvent) => {
@@ -261,11 +270,12 @@ export const IdentityView: React.FC<IdentityViewProps> = ({
 
         <div className="flex gap-2 border-t border-slate-100 pt-3.5 dark:border-slate-800">
           <input
+            ref={nameInputRef}
             id="display-name-input"
             type="text"
             maxLength={32}
-            value={nameInput}
-            onChange={(e) => setNameInput(e.target.value)}
+            enterKeyHint="done"
+            defaultValue={identity.displayName}
             placeholder="Ваше имя"
             className="min-h-[44px] min-w-0 flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 py-2 text-sm text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
           />

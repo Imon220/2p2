@@ -392,11 +392,20 @@ export function useP2PMessenger() {
     }
   }, [routeProfiles]);
 
-  // Periodically expire stale relay presence indicators on the chat list
+  // Only trigger a presence re-render when a contact actually has active relay presence that may expire
   useEffect(() => {
     const timer = window.setInterval(() => {
-      setPresenceNow(Date.now());
-    }, 5000);
+      const now = Date.now();
+      let hasExpirableRelay = false;
+      lastPeerSeenRef.current.forEach((seenAt) => {
+        if (now - seenAt < 26000) {
+          hasExpirableRelay = true;
+        }
+      });
+      if (hasExpirableRelay) {
+        setPresenceNow(now);
+      }
+    }, 6000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -2631,7 +2640,7 @@ export function useP2PMessenger() {
 
   const updateDisplayName = useCallback((name: string) => {
     const nextName = name.trim().slice(0, 32) || 'Мой телефон';
-    const current = identityRef.current;
+    const current = identityRef.current || loadJson<Identity | null>(STORAGE_IDENTITY, null);
     if (!current) return;
     const updated: Identity = { ...current, displayName: nextName };
     identityRef.current = updated;

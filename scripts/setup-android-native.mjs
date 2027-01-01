@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const appVersion = process.env.APP_VERSION || '2.3.0';
+const appVersion = process.env.APP_VERSION || '2.3.1';
 const buildNumber = Number.parseInt(process.env.BUILD_NUMBER || '1', 10) || 1;
 
 const manifestPath = path.resolve('android/app/src/main/AndroidManifest.xml');

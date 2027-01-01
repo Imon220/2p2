@@ -118,12 +118,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onDeleteContact,
   onRenameContact,
 }) => {
-  const [draft, setDraft] = useState('');
+  const [hasDraft, setHasDraft] = useState(false);
+  const draftRef = useRef('');
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const contactNameInputRef = useRef<HTMLInputElement | null>(null);
   const [replyingTo, setReplyingTo] = useState<ReplyQuote | null>(null);
   const [actionMsg, setActionMsg] = useState<ChatMessage | null>(null);
   const [copiedToast, setCopiedToast] = useState(false);
   const [showKeyInfo, setShowKeyInfo] = useState(false);
-  const [contactNameDraft, setContactNameDraft] = useState(contact.displayName);
   const [contactNameSaved, setContactNameSaved] = useState(false);
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -197,6 +199,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const overlayPushedRef = useRef(false);
 
   useEffect(() => {
+    draftRef.current = '';
+    if (composerInputRef.current) {
+      composerInputRef.current.value = '';
+    }
+    setHasDraft(false);
     setReplyingTo(null);
     setActionMsg(null);
   }, [contact.id]);
@@ -235,9 +242,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!draft.trim()) return;
-    onSendMessage(draft, replyingTo || undefined);
-    setDraft('');
+    const liveValue = composerInputRef.current?.value ?? draftRef.current;
+    if (!liveValue.trim()) return;
+    onSendMessage(liveValue, replyingTo || undefined);
+    draftRef.current = '';
+    if (composerInputRef.current) {
+      composerInputRef.current.value = '';
+    }
+    setHasDraft(false);
     setReplyingTo(null);
   };
 
@@ -523,7 +535,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
             type="button"
             onClick={() => {
               setConfirmDelete(false);
-              setContactNameDraft(contact.displayName);
               setContactNameSaved(false);
               setShowKeyInfo(true);
             }}
@@ -1069,33 +1080,43 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </button>
 
             <input
+              ref={composerInputRef}
               type="text"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              defaultValue=""
+              enterKeyHint="send"
+              autoCapitalize="sentences"
+              autoCorrect="on"
+              spellCheck={true}
+              onInput={(e) => {
+                const val = (e.currentTarget as HTMLInputElement).value;
+                draftRef.current = val;
+                const nextHas = val.trim().length > 0;
+                setHasDraft((prev) => (prev === nextHas ? prev : nextHas));
+              }}
               placeholder={isConnected ? 'Сообщение' : 'Сообщение (уйдёт при входе)...'}
               className="min-h-[44px] min-w-0 flex-1 rounded-full border border-slate-200 bg-slate-100/90 px-4 py-2 text-[14.5px] text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:bg-slate-950"
             />
 
-            {draft.trim() ? (
-              <button
-                type="submit"
-                aria-label="Отправить"
-                className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full bg-teal-700 text-white shadow-sm transition hover:bg-teal-600 active:scale-95"
-              >
+            <button
+              type={hasDraft ? 'submit' : 'button'}
+              disabled={!hasDraft && !isConnected}
+              onClick={hasDraft ? undefined : startRecording}
+              aria-label={hasDraft ? 'Отправить' : 'Голосовое сообщение'}
+              title={
+                hasDraft
+                  ? 'Отправить'
+                  : isConnected
+                    ? 'Голосовое сообщение'
+                    : 'Доступно после подключения'
+              }
+              className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full bg-teal-700 text-white shadow-sm transition hover:bg-teal-600 active:scale-95 disabled:opacity-30"
+            >
+              {hasDraft ? (
                 <Send className="h-4 w-4 translate-x-[1px]" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={!isConnected}
-                onClick={startRecording}
-                aria-label="Голосовое сообщение"
-                title={isConnected ? 'Голосовое сообщение' : 'Доступно после подключения'}
-                className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full bg-teal-700 text-white shadow-sm transition hover:bg-teal-600 active:scale-95 disabled:opacity-30"
-              >
+              ) : (
                 <Mic className="h-5 w-5" />
-              </button>
-            )}
+              )}
+            </button>
           </>
         )}
       </form>
@@ -1175,7 +1196,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 className="mt-4 flex gap-2"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const trimmed = contactNameDraft.trim();
+                  const trimmed = (contactNameInputRef.current?.value ?? '').trim();
                   if (!trimmed) return;
                   onRenameContact(trimmed);
                   setContactNameSaved(true);
@@ -1183,10 +1204,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 }}
               >
                 <input
+                  key={`rename-${contact.id}-${contact.displayName}`}
+                  ref={contactNameInputRef}
                   type="text"
                   maxLength={40}
-                  value={contactNameDraft}
-                  onChange={(e) => setContactNameDraft(e.target.value)}
+                  enterKeyHint="done"
+                  defaultValue={contact.displayName}
                   placeholder="Имя контакта"
                   className="min-h-[40px] min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
